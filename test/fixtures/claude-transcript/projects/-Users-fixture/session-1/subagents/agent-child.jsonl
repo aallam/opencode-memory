@@ -1,0 +1,2 @@
+{"type":"session-owner","sessionId":"child-1"}
+{"type":"user","sessionId":"child-1","uuid":"cu1","timestamp":"2026-01-02T03:05:00.000Z","cwd":"/Users/fixture","message":{"role":"user","content":"subagent task"}}

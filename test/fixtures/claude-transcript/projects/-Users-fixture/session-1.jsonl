@@ -1,0 +1,6 @@
+{"type":"session-owner","sessionId":"session-1"}
+{"type":"user","sessionId":"session-1","uuid":"u1","timestamp":"2026-01-02T03:04:05.000Z","cwd":"/Users/fixture","origin":{"kind":"human"},"promptSource":"typed","message":{"role":"user","content":"Please read the file"}}
+{"type":"assistant","sessionId":"session-1","uuid":"a1","parentUuid":"u1","timestamp":"2026-01-02T03:04:06.000Z","cwd":"/Users/fixture","message":{"role":"assistant","content":[{"type":"text","text":"I will read it."},{"type":"thinking","thinking":"The user wants the file."}]}}
+{"type":"assistant","sessionId":"session-1","uuid":"a2","parentUuid":"a1","timestamp":"2026-01-02T03:04:07.000Z","cwd":"/Users/fixture","message":{"role":"assistant","content":[{"type":"tool_use","id":"tool-1","name":"read","input":{"path":"/Users/fixture/file.txt"}}]}}
+{"type":"user","sessionId":"session-1","uuid":"u2","parentUuid":"a2","timestamp":"2026-01-02T03:04:08.000Z","cwd":"/Users/fixture","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"tool-1","content":[{"type":"text","text":"hello from the file"}]}]}}
+{"type":"summary","sessionId":"session-1","summary":"The file said hello."}

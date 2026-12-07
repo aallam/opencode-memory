@@ -1,0 +1,2 @@
+{"type":"session-owner","sessionId":"session-2"}
+{"type":"user","sessionId":"session-2","uuid":"u3","timestamp":"2026-01-02T04:00:00.000Z","cwd":"/Users/fixture","message":{"role":"user","content":"cwd wins over the slug"}}

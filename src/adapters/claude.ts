@@ -4,9 +4,20 @@ import { basename, dirname, join, relative, sep } from "node:path";
 import { createInterface } from "node:readline";
 import { hashId } from "../bounded";
 import { normalizeProject } from "../paths";
-import type { Adapter, DocRow, EvidenceRow, ParseBatch, SourceRef } from "./types";
+import { readJsonlHead, readJsonlLines } from "./jsonl";
+import type {
+  Adapter,
+  DocRow,
+  EvidenceRow,
+  ParseBatch,
+  SessionRow,
+  SourceRef,
+  TurnRow,
+} from "./types";
 
 const MAX_MEMORY_BYTES = 4 * 1024 * 1024;
+const MAX_LINE_BYTES = 1024 * 1024;
+const BATCH_TURNS = 200;
 
 /**
  * Discovers Claude Code's per-project auto-memory files under
@@ -20,14 +31,11 @@ export async function discoverClaudeMemory(root: string): Promise<SourceRef[]> {
   for (const project of projects) {
     if (!project.isDirectory() || project.isSymbolicLink()) continue;
     const memoryDir = join(projectsRoot, project.name, "memory");
-    const files = await readdir(memoryDir, { withFileTypes: true }).catch(() => []);
-    for (const file of files) {
-      if (!file.isFile() || file.isSymbolicLink() || !file.name.endsWith(".md")) continue;
-      const path = join(memoryDir, file.name);
+    for (const path of await walkClaudeMemoryFiles(memoryDir)) {
       const info = await lstat(path).catch(() => undefined);
       if (!info || !info.isFile() || info.isSymbolicLink()) continue;
       sources.push({
-        id: `claude-memory:${project.name}:${file.name}`,
+        id: `claude-memory:${project.name}:${relative(memoryDir, path).split(sep).join("/")}`,
         harness: "claude",
         kind: "claude-memory",
         path,
@@ -55,9 +63,10 @@ export async function* parseClaudeMemory(
   }
 
   const content = await readFile(source.path, "utf8");
-  const memoryDir = dirname(source.path);
-  const projectDir = dirname(memoryDir);
-  const slug = basename(projectDir);
+  const layout = claudeMemoryLayout(source.path);
+  const memoryDir = layout.memoryDir;
+  const projectDir = layout.projectDir;
+  const slug = layout.slug;
   const project = await readProjectCwd(projectDir);
   const parsed = parseFrontmatter(content);
   const metadata = asRecord(parsed.data.metadata);
@@ -95,7 +104,7 @@ export async function* parseClaudeMemory(
   if (!isIndex && originSessionId) {
     const sessionId = `claude:${originSessionId}`;
     evidence.push({
-      id: hashId([id, sessionId, "", source.path, "0"]),
+      id: hashId([id, sessionId, "", source.path, "1"]),
       docId: id,
       sourceId: source.id,
       harness: "claude",
@@ -127,6 +136,335 @@ export function createClaudeMemoryAdapter(options: { root: string }): Adapter {
     discover: () => discoverClaudeMemory(options.root),
     parse: (source, signal) => parseClaudeMemory(source, signal),
   };
+}
+
+/** Discovers top-level and subagent Claude Code JSONL transcripts. */
+export async function discoverClaudeTranscripts(root: string): Promise<SourceRef[]> {
+  const projectsRoot = join(root, "projects");
+  const projects = await readdir(projectsRoot, { withFileTypes: true }).catch(() => []);
+  const sources: SourceRef[] = [];
+
+  const add = async (path: string) => {
+    const info = await lstat(path).catch(() => undefined);
+    if (!info || !info.isFile() || info.isSymbolicLink()) return;
+    sources.push({
+      id: `claude-jsonl:${relative(projectsRoot, path).split(sep).join("/")}`,
+      harness: "claude",
+      kind: "claude-jsonl",
+      path,
+      mtimeMs: info.mtimeMs,
+      size: info.size,
+      checkpoint: {},
+    });
+  };
+
+  for (const project of projects) {
+    if (!project.isDirectory() || project.isSymbolicLink()) continue;
+    const projectDir = join(projectsRoot, project.name);
+    const entries = await readdir(projectDir, { withFileTypes: true }).catch(() => []);
+    for (const entry of entries) {
+      if (entry.isFile() && !entry.isSymbolicLink() && entry.name.endsWith(".jsonl")) {
+        await add(join(projectDir, entry.name));
+      }
+      if (entry.isDirectory() && !entry.isSymbolicLink()) {
+        const subagents = join(projectDir, entry.name, "subagents");
+        const files = await readdir(subagents, { withFileTypes: true }).catch(() => []);
+        for (const file of files) {
+          if (file.isFile() && !file.isSymbolicLink() && file.name.endsWith(".jsonl")) {
+            await add(join(subagents, file.name));
+          }
+        }
+      }
+    }
+  }
+
+  return sources.sort((left, right) => left.path.localeCompare(right.path));
+}
+
+/**
+ * Parses a Claude Code JSONL transcript incrementally. Only complete lines are
+ * consumed; the trailing partial line stays for the next pass.
+ */
+export async function* parseClaudeTranscript(
+  source: SourceRef,
+  signal?: AbortSignal,
+): AsyncGenerator<ParseBatch> {
+  const parentDir = dirname(source.path);
+  const isSubagent = basename(parentDir) === "subagents";
+  const parentSessionId = isSubagent ? basename(dirname(parentDir)) : undefined;
+  const head = await readJsonlHead(source.path, 40);
+  const meta = readTranscriptMeta(head);
+  const externalId = meta.sessionId ?? basename(source.path, ".jsonl");
+  const fullSessionId = parentSessionId
+    ? `claude:${parentSessionId}:${externalId}`
+    : `claude:${externalId}`;
+  const parentId = parentSessionId ? `claude:${parentSessionId}` : undefined;
+
+  const start =
+    source.size < (source.checkpoint.byteOffset ?? 0) ? 0 : (source.checkpoint.byteOffset ?? 0);
+  const startLine = start === 0 ? 0 : (source.checkpoint.lineOffset ?? 0);
+  let project = meta.cwd ? normalizeProject(meta.cwd) : undefined;
+  let title: string | undefined;
+  let createdMs: number | undefined;
+  let updatedMs: number | undefined;
+  let lastByteOffset = start;
+  let lastLineNumber = startLine;
+  let turns: TurnRow[] = [];
+  let stats: Record<string, number> = {};
+  const toolNames = new Map<string, string>();
+
+  const count = (key: string) => {
+    stats[key] = (stats[key] ?? 0) + 1;
+  };
+  const takeStats = () => {
+    const value = stats;
+    stats = {};
+    return value;
+  };
+  const session = (): SessionRow => ({
+    id: fullSessionId,
+    sourceId: source.id,
+    harness: "claude",
+    externalId,
+    parentId,
+    project,
+    directory: project,
+    title: title ?? `Claude session ${externalId.slice(0, 8)}`,
+    createdMs,
+    updatedMs,
+    metadata: {
+      ...(parentSessionId ? { parentSessionId } : {}),
+      ...(meta.gitBranch ? { gitBranch: meta.gitBranch } : {}),
+      ...(meta.version ? { version: meta.version } : {}),
+      ...(meta.agent ? { agent: meta.agent } : {}),
+    },
+  });
+  const emit = (): ParseBatch => ({
+    sourceId: source.id,
+    sessions: [session()],
+    turns,
+    docs: [],
+    evidence: [],
+    checkpoint: { byteOffset: lastByteOffset, lineOffset: lastLineNumber },
+    stats: { ...takeStats(), turns: turns.length },
+  });
+  const pushSystemTurn = (kind: string, text: string) => {
+    const turnId = `${fullSessionId}:${kind}-${lastLineNumber}`;
+    turns.push({
+      id: turnId,
+      sourceId: source.id,
+      sessionId: fullSessionId,
+      harness: "claude",
+      seq: lastLineNumber * 1_000,
+      role: "system",
+      kind,
+      timeMs: updatedMs,
+      text,
+      project,
+      directory: project,
+      citation: { sessionId: externalId, line: lastLineNumber },
+      hash: hashId([source.id, turnId, text]),
+    });
+    count("turn");
+  };
+
+  for await (const item of readJsonlLines(source.path, start, startLine, MAX_LINE_BYTES)) {
+    if (signal?.aborted) return;
+    lastByteOffset = item.byteOffset;
+    lastLineNumber = item.lineNumber;
+    count("lines");
+    if (item.tooLarge) {
+      count("tooLargeLine");
+      continue;
+    }
+    if (item.line.trim() === "") continue;
+
+    let record: unknown;
+    try {
+      record = JSON.parse(item.line);
+    } catch {
+      count("malformed");
+      continue;
+    }
+    if (record === null || typeof record !== "object" || Array.isArray(record)) {
+      count("malformed");
+      continue;
+    }
+    const value = record as Record<string, unknown>;
+    if (typeof value.cwd === "string") project = normalizeProject(value.cwd);
+    const timestamp = parseDate(value.timestamp);
+    if (timestamp !== undefined) {
+      createdMs = createdMs === undefined ? timestamp : Math.min(createdMs, timestamp);
+      updatedMs = updatedMs === undefined ? timestamp : Math.max(updatedMs, timestamp);
+    }
+
+    const type = stringValue(value.type) ?? "unknown";
+    if (type === "user" || type === "assistant") {
+      const role = type === "assistant" ? "assistant" : "user";
+      const message = asRecord(value.message);
+      const content = message.content;
+      const blocks: unknown[] = Array.isArray(content)
+        ? content
+        : typeof content === "string"
+          ? [{ type: "text", text: content }]
+          : [];
+
+      for (let blockIndex = 0; blockIndex < blocks.length; blockIndex += 1) {
+        const block = asRecord(blocks[blockIndex]);
+        const blockType = stringValue(block.type) ?? "unknown";
+        let text: string | undefined;
+        let kind = "message";
+        let turnRole: string = role;
+        let toolName: string | undefined;
+        let toolUseId: string | undefined;
+
+        if (blockType === "text") {
+          text = stringValue(block.text);
+        } else if (blockType === "thinking") {
+          text = stringValue(block.thinking) ?? stringValue(block.text);
+          kind = "reasoning";
+        } else if (blockType === "tool_use") {
+          toolName = stringValue(block.name);
+          toolUseId = stringValue(block.id);
+          text = toolName ? `${toolName}\n${stringify(block.input)}` : undefined;
+          kind = "tool";
+          if (toolUseId && toolName) toolNames.set(toolUseId, toolName);
+        } else if (blockType === "tool_result") {
+          toolUseId = stringValue(block.tool_use_id);
+          toolName = toolUseId ? toolNames.get(toolUseId) : undefined;
+          text = blockText(block.content);
+          kind = "tool-output";
+          turnRole = "tool";
+        } else if (blockType === "image") {
+          text = "[image]";
+          kind = "attachment";
+        } else {
+          count(`unknown:block:${blockType}`);
+          continue;
+        }
+
+        if (text === undefined || (text.trim() === "" && kind !== "attachment")) continue;
+        const uuid = stringValue(value.uuid);
+        const turnId = `${fullSessionId}:${uuid ?? `line-${item.lineNumber}-${blockIndex}`}`;
+        turns.push({
+          id: turnId,
+          sourceId: source.id,
+          sessionId: fullSessionId,
+          harness: "claude",
+          seq: item.lineNumber * 1_000 + blockIndex,
+          role: turnRole,
+          kind,
+          toolName,
+          timeMs: timestamp,
+          text,
+          project,
+          directory: project,
+          citation: {
+            sessionId: externalId,
+            uuid,
+            parentUuid: stringValue(value.parentUuid),
+            cwd: project,
+            gitBranch: stringValue(value.gitBranch),
+            origin: stringValue(asRecord(value.origin).kind),
+            promptSource: stringValue(value.promptSource),
+            isSidechain: value.isSidechain === true,
+            line: item.lineNumber,
+            ...(toolUseId ? { toolUseId } : {}),
+          },
+          hash: hashId([source.id, turnId, text]),
+        });
+        count("turn");
+        if (turnRole === "user" && kind === "message" && title === undefined) {
+          title = text.slice(0, 80);
+        }
+      }
+    } else if (type === "summary") {
+      const text = stringValue(value.summary) ?? stringValue(value.message);
+      if (text) pushSystemTurn("summary", text);
+    } else if (type === "system") {
+      const text = stringValue(value.content) ?? stringValue(value.message);
+      if (text) pushSystemTurn("system", text);
+    } else if (type === "agent-name") {
+      count("skipped");
+    } else if (
+      type === "attachment" ||
+      type === "file-history-snapshot" ||
+      type === "api-request" ||
+      type === "api-request-blob" ||
+      type === "api-request-shape" ||
+      type === "mode" ||
+      type === "permission-mode" ||
+      type === "session-owner" ||
+      type === "atis-latch" ||
+      type === "last-prompt" ||
+      type === "cost-state" ||
+      type === "custom-title"
+    ) {
+      count("skipped");
+    } else {
+      count(`unknown:${type}`);
+    }
+
+    if (turns.length >= BATCH_TURNS) {
+      yield emit();
+      turns = [];
+    }
+  }
+
+  yield emit();
+}
+
+/** Creates a read-only Claude transcript adapter for a Claude root. */
+export function createClaudeTranscriptAdapter(options: { root: string }): Adapter {
+  return {
+    id: "claude-jsonl",
+    discover: () => discoverClaudeTranscripts(options.root),
+    parse: (source, signal) => parseClaudeTranscript(source, signal),
+  };
+}
+
+interface TranscriptMeta {
+  sessionId?: string;
+  cwd?: string;
+  gitBranch?: string;
+  version?: string;
+  agent?: string;
+}
+
+function readTranscriptMeta(records: Record<string, unknown>[]): TranscriptMeta {
+  const meta: TranscriptMeta = {};
+  for (const record of records) {
+    for (const key of ["sessionId", "cwd", "gitBranch", "version"] as const) {
+      if (meta[key] === undefined && typeof record[key] === "string") meta[key] = record[key];
+    }
+    if (meta.agent === undefined && typeof record.agentName === "string") {
+      meta.agent = record.agentName;
+    }
+    if (meta.agent === undefined && typeof record.agent === "string") {
+      meta.agent = record.agent;
+    }
+  }
+  return meta;
+}
+
+function blockText(value: unknown): string | undefined {
+  if (typeof value === "string") return value;
+  if (!Array.isArray(value)) return undefined;
+  const parts = value
+    .map((item) => {
+      if (typeof item === "string") return item;
+      return stringValue(asRecord(item).text) ?? "";
+    })
+    .filter((part) => part !== "");
+  return parts.length > 0 ? parts.join("\n") : undefined;
+}
+
+function stringify(value: unknown): string {
+  try {
+    return JSON.stringify(value ?? {});
+  } catch {
+    return String(value);
+  }
 }
 
 interface Frontmatter {
@@ -195,6 +533,38 @@ function extractPageIDs(body: string, slug: string): string[] {
     ids.add(`doc:claude:${slug}:${normalized}`);
   }
   return [...ids];
+}
+
+function claudeMemoryLayout(path: string): {
+  memoryDir: string;
+  projectDir: string;
+  slug: string;
+} {
+  const parts = path.split(sep);
+  const memoryIndex = parts.lastIndexOf("memory");
+  if (memoryIndex > 0) {
+    const memoryDir = parts.slice(0, memoryIndex + 1).join(sep);
+    const projectDir = parts.slice(0, memoryIndex).join(sep);
+    return { memoryDir, projectDir, slug: basename(projectDir) };
+  }
+  const memoryDir = dirname(path);
+  const projectDir = dirname(memoryDir);
+  return { memoryDir, projectDir, slug: basename(projectDir) };
+}
+
+async function walkClaudeMemoryFiles(dir: string): Promise<string[]> {
+  const entries = await readdir(dir, { withFileTypes: true }).catch(() => []);
+  const files: string[] = [];
+  for (const entry of entries) {
+    if (entry.isSymbolicLink()) continue;
+    const path = join(dir, entry.name);
+    if (entry.isDirectory()) {
+      files.push(...(await walkClaudeMemoryFiles(path)));
+    } else if (entry.isFile() && entry.name.endsWith(".md")) {
+      files.push(path);
+    }
+  }
+  return files;
 }
 
 async function readProjectCwd(projectDir: string): Promise<string | undefined> {
