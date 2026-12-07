@@ -23,12 +23,14 @@ describe("Claude memory adapter", () => {
     const adapter = createClaudeMemoryAdapter({ root: fixtureRoot });
     const { sources } = await collect(adapter);
 
-    expect(sources).toHaveLength(3);
+    expect(sources).toHaveLength(4);
     expect(sources.map((source) => source.kind)).toEqual([
       "claude-memory",
       "claude-memory",
       "claude-memory",
+      "claude-memory",
     ]);
+    expect(sources.some((source) => source.path.endsWith("sub/nested.md"))).toBe(true);
   });
 
   test("parses pages, frontmatter and the linked index", async () => {
@@ -36,7 +38,8 @@ describe("Claude memory adapter", () => {
     const { batches } = await collect(adapter);
     const docs = batches.flatMap((batch) => batch.docs);
 
-    expect(docs).toHaveLength(3);
+    expect(docs).toHaveLength(4);
+    expect(docs.some((doc) => doc.id.endsWith(":sub/nested.md"))).toBe(true);
     const retry = docs.find((doc) => doc.id.endsWith(":retry.md"));
     expect(retry).toMatchObject({
       kind: "memory-page",

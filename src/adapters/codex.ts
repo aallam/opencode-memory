@@ -11,10 +11,13 @@ const MAX_MEMORY_BYTES = 4 * 1024 * 1024;
  * Discovers Codex memory files and the memory SQLite database. Rollout summary
  * files covered by a newer `stage1_outputs` row are skipped.
  */
-export async function discoverCodexMemory(root: string): Promise<SourceRef[]> {
+export async function discoverCodexMemory(
+  root: string,
+  options: { sqliteThreads?: Map<string, number> } = {},
+): Promise<SourceRef[]> {
   const memories = join(root, "memories");
   const sqlitePath = join(root, "memories_1.sqlite");
-  const sqliteThreads = await readSqliteThreads(sqlitePath);
+  const sqliteThreads = options.sqliteThreads ?? (await readSqliteThreads(sqlitePath));
   const sources: SourceRef[] = [];
 
   const addFile = async (path: string, kind: "codex-memory") => {
@@ -44,10 +47,7 @@ export async function discoverCodexMemory(root: string): Promise<SourceRef[]> {
     if (!info || !info.isFile() || info.isSymbolicLink()) continue;
     const header = await readHeader(path);
     const threadId = header.thread_id;
-    if (threadId) {
-      const stored = sqliteThreads.get(threadId);
-      if (stored !== undefined && toMs(stored) >= info.mtimeMs) continue;
-    }
+    if (threadId && sqliteThreads.has(threadId)) continue;
     sources.push({
       id: `codex-memory:${relative(memories, path).split(sep).join("/")}`,
       harness: "codex",
@@ -84,6 +84,7 @@ export async function discoverCodexMemory(root: string): Promise<SourceRef[]> {
 export async function* parseCodexMemory(
   source: SourceRef,
   signal?: AbortSignal,
+  options: { sqliteThreads?: Map<string, number> } = {},
 ): AsyncGenerator<ParseBatch> {
   if (signal?.aborted) return;
   if (source.kind === "codex-sqlite") {
@@ -103,9 +104,9 @@ export async function* parseCodexMemory(
   } else if (name === "memory_summary.md") {
     parsed = parseSummary(source, content);
   } else if (name === "raw_memories.md") {
-    parsed = parseRawMemories(source, content);
+    parsed = parseRawMemories(source, content, options.sqliteThreads);
   } else if (source.path.includes(`${sep}rollout_summaries${sep}`)) {
-    parsed = parseRolloutSummary(source, content);
+    parsed = parseRolloutSummary(source, content, options.sqliteThreads);
   } else {
     parsed = parseExtension(source, content);
   }
@@ -126,10 +127,16 @@ export async function* parseCodexMemory(
 
 /** Creates a read-only Codex memory adapter for a Codex root. */
 export function createCodexMemoryAdapter(options: { root: string }): Adapter {
+  let threads: Promise<Map<string, number>> | undefined;
+  const getThreads = () => (threads ??= readSqliteThreads(join(options.root, "memories_1.sqlite")));
+
   return {
     id: "codex-memory",
-    discover: () => discoverCodexMemory(options.root),
-    parse: (source, signal) => parseCodexMemory(source, signal),
+    discover: async () => discoverCodexMemory(options.root, { sqliteThreads: await getThreads() }),
+    parse: async function* (source, signal) {
+      const sqliteThreads = await getThreads();
+      yield* parseCodexMemory(source, signal, { sqliteThreads });
+    },
   };
 }
 
@@ -197,13 +204,12 @@ function parseTaskGroups(source: SourceRef, content: string): ParsedDocs {
       if (!link.threadId) continue;
       const sessionId = `codex:${link.threadId}`;
       evidence.push({
-        id: hashId([id, sessionId, "", link.rolloutPath ?? "", String(section.line)]),
+        id: hashId([id, sessionId, "", link.rolloutPath ?? "", "0"]),
         docId: id,
         sourceId: source.id,
         harness: "codex",
         sessionId,
         sourcePath: link.rolloutPath,
-        line: section.line,
         label: "rollout summary",
       });
     }
@@ -230,12 +236,17 @@ function parseSummary(source: SourceRef, content: string): ParsedDocs {
   return { docs, evidence: [] };
 }
 
-function parseRawMemories(source: SourceRef, content: string): ParsedDocs {
+function parseRawMemories(
+  source: SourceRef,
+  content: string,
+  sqliteThreads?: Map<string, number>,
+): ParsedDocs {
   const docs: DocRow[] = [];
   const evidence: EvidenceRow[] = [];
 
   for (const section of splitSections(content, /^## Thread `([^`]+)`$/gm)) {
     const threadId = section.title;
+    if (sqliteThreads?.has(threadId)) continue;
     const cwd = extractLine(section.body, "cwd");
     const rolloutPath = extractLine(section.body, "rollout_path");
     const updatedAt = extractLine(section.body, "updated_at");
@@ -262,13 +273,12 @@ function parseRawMemories(source: SourceRef, content: string): ParsedDocs {
 
     const sessionId = `codex:${threadId}`;
     evidence.push({
-      id: hashId([id, sessionId, "", rolloutPath ?? "", String(section.line)]),
+      id: hashId([id, sessionId, "", rolloutPath ?? "", "0"]),
       docId: id,
       sourceId: source.id,
       harness: "codex",
       sessionId,
       sourcePath: rolloutPath,
-      line: section.line,
       label: "raw rollout",
     });
   }
@@ -276,9 +286,14 @@ function parseRawMemories(source: SourceRef, content: string): ParsedDocs {
   return { docs, evidence };
 }
 
-function parseRolloutSummary(source: SourceRef, content: string): ParsedDocs {
+function parseRolloutSummary(
+  source: SourceRef,
+  content: string,
+  sqliteThreads?: Map<string, number>,
+): ParsedDocs {
   const header = parseHeader(content);
   const threadId = header.values.thread_id ?? basename(source.path, ".md");
+  if (sqliteThreads?.has(threadId)) return { docs: [], evidence: [] };
   const rolloutPath = header.values.rollout_path;
   const project = header.values.cwd ? normalizeProject(header.values.cwd) : undefined;
   const id = `codex:thread:${threadId}:summary`;
@@ -308,13 +323,12 @@ function parseRolloutSummary(source: SourceRef, content: string): ParsedDocs {
     docs: [doc],
     evidence: [
       {
-        id: hashId([id, sessionId, "", rolloutPath ?? "", "1"]),
+        id: hashId([id, sessionId, "", rolloutPath ?? "", "0"]),
         docId: id,
         sourceId: source.id,
         harness: "codex",
         sessionId,
         sourcePath: rolloutPath,
-        line: 1,
         label: "raw rollout",
       },
     ],
@@ -413,13 +427,12 @@ async function* parseCodexSqlite(
       for (const docId of [rawId, summaryId]) {
         const sessionId = `codex:${row.thread_id}`;
         evidence.push({
-          id: hashId([docId, sessionId, "", rolloutPath ?? "", "1"]),
+          id: hashId([docId, sessionId, "", rolloutPath ?? "", "0"]),
           docId,
           sourceId: source.id,
           harness: "codex",
           sessionId,
           sourcePath: rolloutPath,
-          line: 1,
           label: "thread",
         });
       }

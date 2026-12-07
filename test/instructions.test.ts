@@ -1,6 +1,8 @@
+import { mkdtemp, rm, symlink } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { describe, expect, test } from "vitest";
+import { afterEach, describe, expect, test } from "vitest";
 import { createInstructionsAdapter, discoverInstructions } from "../src/adapters/instructions";
 import type { Adapter, ParseBatch } from "../src/adapters/types";
 
@@ -8,6 +10,13 @@ const fixtureRoot = fileURLToPath(new URL("./fixtures/instructions/", import.met
 const home = join(fixtureRoot, "home");
 const project = join(fixtureRoot, "project");
 const subproject = join(project, "sub");
+const dirs: string[] = [];
+
+afterEach(async () => {
+  for (const dir of dirs.splice(0)) {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
 
 async function collect(adapter: Adapter): Promise<{
   sources: Awaited<ReturnType<Adapter["discover"]>>;
@@ -68,6 +77,17 @@ describe("instruction adapter", () => {
 
   test("deduplicates the same file reached from overlapping roots", async () => {
     const sources = await discoverInstructions([project, project, join(project, ".")], home);
+    const matches = sources.filter((source) => source.path === join(project, "AGENTS.md"));
+    expect(matches).toHaveLength(1);
+  });
+
+  test("deduplicates a real path reached through a symlinked root", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "opencode-memory-instructions-"));
+    dirs.push(dir);
+    const linkedProject = join(dir, "linked-project");
+    await symlink(project, linkedProject, "dir");
+
+    const sources = await discoverInstructions([project, linkedProject], home);
     const matches = sources.filter((source) => source.path === join(project, "AGENTS.md"));
     expect(matches).toHaveLength(1);
   });

@@ -35,7 +35,10 @@ async function collect(adapter: Adapter): Promise<{
   return { sources, batches };
 }
 
-async function createMemoryDb(root: string): Promise<string> {
+async function createMemoryDb(
+  root: string,
+  options: { sourceUpdatedAt?: number } = {},
+): Promise<string> {
   const path = join(root, "memories_1.sqlite");
   const opened = await openSqlite(path);
   expect(opened.ok).toBe(true);
@@ -57,7 +60,7 @@ async function createMemoryDb(root: string): Promise<string> {
     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
     [
       "thread-1",
-      Math.floor(Date.now() / 1000) + 3_600,
+      options.sourceUpdatedAt ?? Math.floor(Date.now() / 1000) + 3_600,
       "description: Fix the provider regression.\ncwd: /Users/fixture\nrollout_path: /Users/fixture/.codex/sessions/rollout-aaaa.jsonl",
       "# Fixed the provider regression\n\nOutcome: success",
       "provider-fix",
@@ -101,9 +104,11 @@ describe("Codex memory adapter", () => {
         expect.objectContaining({
           sessionId: "codex:thread-1",
           label: "rollout summary",
+          sourcePath: expect.stringContaining("rollout-aaaa.jsonl"),
         }),
       ]),
     );
+    expect(evidence.find((row) => row.label === "rollout summary")?.line).toBeUndefined();
   });
 
   test("parses profile sections, raw threads and extensions", async () => {
@@ -141,9 +146,30 @@ describe("Codex memory adapter", () => {
       expect.arrayContaining(["codex:thread:thread-1:raw", "codex:thread:thread-1:summary"]),
     );
     expect(evidence).toHaveLength(2);
-    expect(evidence[0]).toMatchObject({ sessionId: "codex:thread-1", label: "thread" });
+    expect(evidence[0]).toMatchObject({
+      sessionId: "codex:thread-1",
+      label: "thread",
+      sourcePath: expect.stringContaining("rollout-aaaa.jsonl"),
+    });
+    expect(evidence[0]?.line).toBeUndefined();
     expect(batches[0]?.checkpoint.maxGeneratedAt).toBeGreaterThan(0);
     expect(dbPath).toContain("memories_1.sqlite");
+  });
+
+  test("keeps SQLite canonical when the rollout file is newer", async () => {
+    const root = await copyFixture();
+    await createMemoryDb(root, { sourceUpdatedAt: 1 });
+
+    const adapter = createCodexMemoryAdapter({ root });
+    const { batches } = await collect(adapter);
+    const docs = batches.flatMap((batch) => batch.docs);
+    const ids = docs.map((doc) => doc.id);
+
+    expect(new Set(ids).size).toBe(ids.length);
+    expect(docs.filter((doc) => doc.id.startsWith("codex:thread:thread-1:"))).toHaveLength(2);
+    expect(
+      docs.some((doc) => doc.sourcePath.endsWith("raw_memories.md") && doc.id.includes("thread-1")),
+    ).toBe(false);
   });
 
   test("does not modify the source database", async () => {
