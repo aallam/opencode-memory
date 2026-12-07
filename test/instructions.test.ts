@@ -1,0 +1,74 @@
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { describe, expect, test } from "vitest";
+import { createInstructionsAdapter, discoverInstructions } from "../src/adapters/instructions";
+import type { Adapter, ParseBatch } from "../src/adapters/types";
+
+const fixtureRoot = fileURLToPath(new URL("./fixtures/instructions/", import.meta.url));
+const home = join(fixtureRoot, "home");
+const project = join(fixtureRoot, "project");
+const subproject = join(project, "sub");
+
+async function collect(adapter: Adapter): Promise<{
+  sources: Awaited<ReturnType<Adapter["discover"]>>;
+  batches: ParseBatch[];
+}> {
+  const sources = await adapter.discover();
+  const batches: ParseBatch[] = [];
+  for (const source of sources) {
+    for await (const batch of adapter.parse(source)) batches.push(batch);
+  }
+  return { sources, batches };
+}
+
+describe("instruction adapter", () => {
+  test("discovers global and project instruction files", async () => {
+    const adapter = createInstructionsAdapter({
+      home,
+      projectRoots: [project, subproject],
+    });
+    const { sources } = await collect(adapter);
+    const paths = sources.map((source) => source.path);
+
+    expect(paths).toEqual(
+      expect.arrayContaining([
+        join(home, "AGENTS.md"),
+        join(home, ".claude", "CLAUDE.md"),
+        join(home, ".claude", "rules", "context7.md"),
+        join(project, "AGENTS.md"),
+        join(subproject, "CLAUDE.md"),
+      ]),
+    );
+  });
+
+  test("parses global and project documents", async () => {
+    const adapter = createInstructionsAdapter({
+      home,
+      projectRoots: [project, subproject],
+    });
+    const { batches } = await collect(adapter);
+    const docs = batches.flatMap((batch) => batch.docs);
+
+    const global = docs.find((doc) => doc.sourcePath === join(home, "AGENTS.md"));
+    expect(global).toMatchObject({
+      harness: "shared",
+      kind: "instruction",
+      title: "Global agent instructions",
+      project: undefined,
+    });
+
+    const projectDoc = docs.find((doc) => doc.sourcePath === join(project, "AGENTS.md"));
+    expect(projectDoc).toMatchObject({
+      harness: "shared",
+      kind: "instruction",
+      title: "Project instructions",
+      project,
+    });
+  });
+
+  test("deduplicates the same file reached from overlapping roots", async () => {
+    const sources = await discoverInstructions([project, project, join(project, ".")], home);
+    const matches = sources.filter((source) => source.path === join(project, "AGENTS.md"));
+    expect(matches).toHaveLength(1);
+  });
+});
