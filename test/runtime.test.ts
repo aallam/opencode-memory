@@ -20,23 +20,27 @@ afterEach(() => {
 
 describe("sqlite runtime", () => {
   test("opens an in-memory database and detects FTS5", async () => {
-    const db = await openSqlite(":memory:");
-    expect(db).not.toBeNull();
-    expect(hasFts5(db!)).toBe(true);
+    const opened = await openSqlite(":memory:");
+    expect(opened.ok).toBe(true);
+    if (!opened.ok) return;
 
-    db!.exec("CREATE VIRTUAL TABLE t USING fts5(x)");
-    db!.run("INSERT INTO t VALUES (?)", ["hello world"]);
-    expect(db!.all("SELECT x FROM t WHERE t MATCH ?", ["hello"])).toEqual([{ x: "hello world" }]);
-    db!.close();
+    expect(hasFts5(opened.db)).toBe(true);
+    opened.db.exec("CREATE VIRTUAL TABLE t USING fts5(x)");
+    opened.db.run("INSERT INTO t VALUES (?)", ["hello world"]);
+    expect(opened.db.all("SELECT x FROM t WHERE t MATCH ?", ["hello"])).toEqual([
+      { x: "hello world" },
+    ]);
+    opened.db.close();
   });
 
   test("read-only open rejects writes and keeps the source intact", async () => {
     const path = join(tempDir(), "source.db");
     const writer = await openSqlite(path);
-    expect(writer).not.toBeNull();
-    writer!.exec("CREATE TABLE t (x TEXT)");
-    writer!.run("INSERT INTO t VALUES (?)", ["hello"]);
-    writer!.close();
+    expect(writer.ok).toBe(true);
+    if (!writer.ok) return;
+    writer.db.exec("CREATE TABLE t (x TEXT)");
+    writer.db.run("INSERT INTO t VALUES (?)", ["hello"]);
+    writer.db.close();
 
     const opened = await openSqliteReadOnly(path);
     expect(opened.ok).toBe(true);

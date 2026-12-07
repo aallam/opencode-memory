@@ -1,5 +1,10 @@
+/** A value SQLite can bind directly. */
 export type SqlValue = string | number | bigint | null | Uint8Array;
 
+/** Result of opening a SQLite database: a handle or a human-readable failure. */
+export type OpenResult = { ok: true; db: SqliteDb } | { ok: false; reason: string };
+
+/** Synchronous SQLite handle shared by the Bun and Node runtimes. */
 export interface SqliteDb {
   exec(sql: string): void;
   run(sql: string, params?: SqlValue[]): { changes: number; lastInsertRowid: number };
@@ -98,22 +103,22 @@ function isBunRuntime(): boolean {
   return typeof (globalThis as { Bun?: unknown }).Bun !== "undefined";
 }
 
-export async function openSqlite(path: string): Promise<SqliteDb | null> {
+/** Opens or creates a SQLite file, preferring Bun's driver when available. */
+export async function openSqlite(path: string): Promise<OpenResult> {
   try {
     if (isBunRuntime()) {
       const mod = await import("bun:sqlite");
-      return makeDb(bunPrimitives(new mod.Database(path, { create: true })));
+      return { ok: true, db: makeDb(bunPrimitives(new mod.Database(path, { create: true }))) };
     }
     const mod = await import("node:sqlite");
-    return makeDb(nodePrimitives(new mod.DatabaseSync(path)));
-  } catch {
-    return null;
+    return { ok: true, db: makeDb(nodePrimitives(new mod.DatabaseSync(path))) };
+  } catch (error) {
+    return { ok: false, reason: `cannot open ${path}: ${describeError(error)}` };
   }
 }
 
-export async function openSqliteReadOnly(
-  path: string,
-): Promise<{ ok: true; db: SqliteDb } | { ok: false; reason: string }> {
+/** Opens an existing SQLite file with query-only enforcement and a short busy timeout. */
+export async function openSqliteReadOnly(path: string): Promise<OpenResult> {
   if (path === ":memory:") {
     return { ok: false, reason: "in-memory database (:memory:) has no file to read" };
   }
@@ -150,6 +155,7 @@ export async function openSqliteReadOnly(
   return { ok: true, db };
 }
 
+/** Returns true when the database was built with FTS5. */
 export function hasFts5(db: SqliteDb): boolean {
   try {
     db.exec("CREATE VIRTUAL TABLE temp.__opencode_memory_fts5_probe USING fts5(x)");
@@ -158,4 +164,15 @@ export function hasFts5(db: SqliteDb): boolean {
   } catch {
     return false;
   }
+}
+
+/** Returns true when an error is SQLite lock contention rather than a real failure. */
+export function isBusyError(error: unknown): boolean {
+  if (error === null || typeof error !== "object") return false;
+  const shaped = error as { code?: unknown; errcode?: unknown; message?: unknown };
+  if (shaped.code === "SQLITE_BUSY") return true;
+  if (typeof shaped.errcode === "number" && (shaped.errcode & 255) === 5) return true;
+  return (
+    typeof shaped.message === "string" && /SQLITE_BUSY|database is locked/i.test(shaped.message)
+  );
 }
