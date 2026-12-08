@@ -1,4 +1,9 @@
-# opencode-memory
+<h1 align="center">opencode-memory</h1>
+
+<p align="center">
+  <a href="https://www.npmjs.com/package/@aallam/opencode-memory"><img alt="npm version" src="https://img.shields.io/npm/v/%40aallam%2Fopencode-memory"></a>
+  <a href="https://github.com/aallam/opencode-memory/blob/main/LICENSE"><img alt="license" src="https://img.shields.io/npm/l/%40aallam%2Fopencode-memory"></a>
+</p>
 
 Cross-harness memory and transcript recall for OpenCode v2. Published as
 `@aallam/opencode-memory`.
@@ -204,47 +209,8 @@ rm ~/.cache/opencode-memory/index.db
 
 The next run rebuilds the index from the source stores. Source data is never touched.
 
-## Releasing
+## Contributing
 
-Releases use staged publishing through GitHub Actions and npm trusted publishing. A `v*` tag stages
-the package; a maintainer reviews and approves it with 2FA before it becomes public.
-
-```sh
-npm version patch
-git push --follow-tags
-```
-
-The `publish` workflow installs an npm version that supports staged publishing, runs `npm ci` and
-`npm run check`, verifies that the tag matches the package version, and runs `npm stage publish`
-with provenance.
-
-Review and approve the staged version:
-
-```sh
-npm stage list @aallam/opencode-memory
-npm stage view <stage-id>
-npm stage download <stage-id>
-npm stage approve <stage-id>
-```
-
-Approval requires npm CLI 11.15.0 or later and 2FA. You can also approve from the **Staged Packages**
-tab on npmjs.com.
-
-Configure the npm trusted publisher for repository `aallam/opencode-memory`, workflow `publish.yml`,
-and environment `npm`. Leave **Allow npm publish** unchecked so the workflow can only stage packages;
-`npm stage publish` is always allowed. Provenance requires the GitHub repository to be public.
-
-## Development
-
-```sh
-npm install
-npm run typecheck
-npm test
-npm run build
-```
-
-Run every check with:
-
-```sh
-npm run check
-```
+See
+[CONTRIBUTING.md](https://github.com/aallam/opencode-memory/blob/main/CONTRIBUTING.md) for local
+development, testing, performance checks, and the staged npm release process.
