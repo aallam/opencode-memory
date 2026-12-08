@@ -3,9 +3,20 @@ import { basename, join, relative, sep } from "node:path";
 import { hashId } from "../bounded";
 import { normalizeProject } from "../paths";
 import { openSqliteReadOnly } from "../runtime/sqlite";
-import type { Adapter, DocRow, EvidenceRow, ParseBatch, SourceRef } from "./types";
+import { readJsonlHead, readJsonlLines } from "./jsonl";
+import type {
+  Adapter,
+  DocRow,
+  EvidenceRow,
+  ParseBatch,
+  SessionRow,
+  SourceRef,
+  TurnRow,
+} from "./types";
 
 const MAX_MEMORY_BYTES = 4 * 1024 * 1024;
+const MAX_LINE_BYTES = 1024 * 1024;
+const BATCH_TURNS = 200;
 
 /**
  * Discovers Codex memory files and the memory SQLite database. Rollout summary
@@ -137,6 +148,492 @@ export function createCodexMemoryAdapter(options: { root: string }): Adapter {
       const sqliteThreads = await getThreads();
       yield* parseCodexMemory(source, signal, { sqliteThreads });
     },
+  };
+}
+
+/** Discovers Codex session rollouts under `sessions/` and `archived_sessions/`. */
+export async function discoverCodexTranscripts(root: string): Promise<SourceRef[]> {
+  const sources: SourceRef[] = [];
+  const add = async (path: string) => {
+    const info = await lstat(path).catch(() => undefined);
+    if (!info || !info.isFile() || info.isSymbolicLink()) return;
+    sources.push({
+      id: `codex-jsonl:${relative(root, path).split(sep).join("/")}`,
+      harness: "codex",
+      kind: "codex-jsonl",
+      path,
+      mtimeMs: info.mtimeMs,
+      size: info.size,
+      checkpoint: {},
+    });
+  };
+
+  for (const directory of [join(root, "sessions"), join(root, "archived_sessions")]) {
+    for (const path of await walkJsonl(directory)) await add(path);
+  }
+
+  return sources.sort((left, right) => left.path.localeCompare(right.path));
+}
+
+/**
+ * Parses a Codex rollout JSONL incrementally. `response_item` records carry the
+ * searchable content; `event_msg` records are deduplicated against them and
+ * enrich the matching tool or assistant turns.
+ */
+export async function* parseCodexTranscript(
+  source: SourceRef,
+  signal?: AbortSignal,
+): AsyncGenerator<ParseBatch> {
+  const head = await readJsonlHead(source.path, 20);
+  const sessionMeta = head.find((record) => record.type === "session_meta");
+  const sessionPayload = asRecord(sessionMeta?.payload);
+  const threadId = stringValue(sessionPayload.id) ?? fallbackThreadId(source.path);
+  const sessionId = `codex:${threadId}`;
+
+  let project = stringValue(sessionPayload.cwd)
+    ? normalizeProject(stringValue(sessionPayload.cwd)!)
+    : undefined;
+  let title: string | undefined;
+  let createdMs =
+    parseTimestamp(sessionPayload.timestamp) ?? parseTimestamp(sessionMeta?.timestamp);
+  let updatedMs = createdMs;
+  let model = stringValue(sessionPayload.model);
+  let timezone: string | undefined;
+  let approvalPolicy: string | undefined;
+  let lastByteOffset =
+    source.size < (source.checkpoint.byteOffset ?? 0) ? 0 : (source.checkpoint.byteOffset ?? 0);
+  let lastLineNumber = lastByteOffset === 0 ? 0 : (source.checkpoint.lineOffset ?? 0);
+  let turns: TurnRow[] = [];
+  let stats: Record<string, number> = {};
+  const seen = new Map<string, true>();
+  const callTools = new Map<string, string>();
+  const outputTurns = new Map<string, TurnRow>();
+  const callMeta = new Map<string, Record<string, unknown>>();
+
+  const count = (key: string) => {
+    stats[key] = (stats[key] ?? 0) + 1;
+  };
+  const takeStats = () => {
+    const value = stats;
+    stats = {};
+    return value;
+  };
+  const session = (): SessionRow => ({
+    id: sessionId,
+    sourceId: source.id,
+    harness: "codex",
+    externalId: threadId,
+    project,
+    directory: project,
+    title: title ?? `Codex session ${threadId.slice(0, 8)}`,
+    createdMs,
+    updatedMs,
+    metadata: {
+      ...(stringValue(sessionPayload.cli_version)
+        ? { cliVersion: stringValue(sessionPayload.cli_version) }
+        : {}),
+      ...(stringValue(sessionPayload.model_provider)
+        ? { modelProvider: stringValue(sessionPayload.model_provider) }
+        : {}),
+      ...(stringValue(sessionPayload.source) ? { source: stringValue(sessionPayload.source) } : {}),
+      ...(stringValue(sessionPayload.originator)
+        ? { originator: stringValue(sessionPayload.originator) }
+        : {}),
+      ...(model ? { model } : {}),
+      ...(timezone ? { timezone } : {}),
+      ...(approvalPolicy ? { approvalPolicy } : {}),
+    },
+  });
+  const emit = (): ParseBatch => ({
+    sourceId: source.id,
+    sessions: [session()],
+    turns,
+    docs: [],
+    evidence: [],
+    checkpoint: { byteOffset: lastByteOffset, lineOffset: lastLineNumber },
+    stats: { ...takeStats(), turns: turns.length },
+  });
+  const remember = (role: string, text: string) => {
+    seen.set(`${role}\u0000${normalizeText(text)}`, true);
+    if (seen.size > 2_000) {
+      const first = seen.keys().next().value;
+      if (first !== undefined) seen.delete(first);
+    }
+  };
+  const updateTimes = (timestamp: number | undefined) => {
+    if (timestamp === undefined) return;
+    createdMs = createdMs === undefined ? timestamp : Math.min(createdMs, timestamp);
+    updatedMs = updatedMs === undefined ? timestamp : Math.max(updatedMs, timestamp);
+  };
+
+  for await (const item of readJsonlLines(
+    source.path,
+    lastByteOffset,
+    lastLineNumber,
+    MAX_LINE_BYTES,
+  )) {
+    if (signal?.aborted) return;
+    lastByteOffset = item.byteOffset;
+    lastLineNumber = item.lineNumber;
+    count("lines");
+    if (item.tooLarge) {
+      count("tooLargeLine");
+      continue;
+    }
+    if (item.line.trim() === "") continue;
+
+    let record: unknown;
+    try {
+      record = JSON.parse(item.line);
+    } catch {
+      count("malformed");
+      continue;
+    }
+    if (record === null || typeof record !== "object" || Array.isArray(record)) {
+      count("malformed");
+      continue;
+    }
+    const value = record as Record<string, unknown>;
+    const payload = asRecord(value.payload);
+    const type = stringValue(value.type) ?? "unknown";
+    updateTimes(parseTimestamp(value.timestamp) ?? parseTimestamp(payload.timestamp));
+    if (typeof payload.cwd === "string") project = normalizeProject(payload.cwd);
+
+    if (type === "session_meta") {
+      model = stringValue(payload.model) ?? model;
+      count("metadata");
+      continue;
+    }
+    if (type === "turn_context") {
+      model = stringValue(payload.model) ?? model;
+      timezone = stringValue(payload.timezone) ?? timezone;
+      approvalPolicy = stringValue(payload.approval_policy) ?? approvalPolicy;
+      count("metadata");
+      continue;
+    }
+
+    if (type === "response_item") {
+      const payloadType = stringValue(payload.type) ?? "unknown";
+      if (payloadType === "message") {
+        const role = stringValue(payload.role) ?? "system";
+        const kind = role === "developer" || role === "system" ? "system" : "message";
+        const contents = Array.isArray(payload.content)
+          ? payload.content
+          : typeof payload.content === "string"
+            ? [payload.content]
+            : [];
+        for (let index = 0; index < contents.length; index += 1) {
+          const block =
+            typeof contents[index] === "string"
+              ? { type: "text", text: contents[index] }
+              : asRecord(contents[index]);
+          const text = stringValue(block.text);
+          if (!text) continue;
+          const turnId = `codex:${threadId}:${item.lineNumber}:${payloadType}-${index}`;
+          turns.push({
+            id: turnId,
+            sourceId: source.id,
+            sessionId,
+            harness: "codex",
+            seq: item.lineNumber * 1_000 + index,
+            role,
+            kind,
+            timeMs: parseTimestamp(value.timestamp),
+            text,
+            project,
+            directory: project,
+            citation: {
+              threadId,
+              line: item.lineNumber,
+              role,
+              phase: stringValue(payload.phase),
+            },
+            hash: hashId([source.id, turnId, text]),
+          });
+          count("turn");
+          remember(role, text);
+          if (role === "user" && kind === "message" && title === undefined) {
+            title = text.slice(0, 80);
+          }
+        }
+      } else if (payloadType === "function_call" || payloadType === "custom_tool_call") {
+        const toolName = stringValue(payload.name) ?? payloadType;
+        const callId = stringValue(payload.call_id) ?? `${item.lineNumber}`;
+        const args = stringValue(payload.arguments) ?? stringValue(payload.input) ?? "";
+        const text = `${toolName}\n${args}`;
+        const turnId = `codex:${threadId}:${item.lineNumber}:tool`;
+        const turn: TurnRow = {
+          id: turnId,
+          sourceId: source.id,
+          sessionId,
+          harness: "codex",
+          seq: item.lineNumber * 1_000,
+          role: "assistant",
+          kind: "tool",
+          toolName,
+          timeMs: parseTimestamp(value.timestamp),
+          text,
+          project,
+          directory: project,
+          citation: { threadId, callId, line: item.lineNumber },
+          hash: hashId([source.id, turnId, text]),
+        };
+        turns.push(turn);
+        callTools.set(callId, toolName);
+        count("turn");
+      } else if (
+        payloadType === "function_call_output" ||
+        payloadType === "custom_tool_call_output"
+      ) {
+        const callId = stringValue(payload.call_id) ?? `${item.lineNumber}`;
+        const toolName = callTools.get(callId) ?? "unknown";
+        const text = textValue(payload.output) ?? "output";
+        const turnId = `codex:${threadId}:${item.lineNumber}:tool-output`;
+        const extra = callMeta.get(callId);
+        if (extra) callMeta.delete(callId);
+        const turn: TurnRow = {
+          id: turnId,
+          sourceId: source.id,
+          sessionId,
+          harness: "codex",
+          seq: item.lineNumber * 1_000,
+          role: "tool",
+          kind: "tool-output",
+          toolName,
+          timeMs: parseTimestamp(value.timestamp),
+          text,
+          project,
+          directory: project,
+          citation: { threadId, callId, line: item.lineNumber, ...extra },
+          hash: hashId([source.id, turnId, text]),
+        };
+        turns.push(turn);
+        outputTurns.set(callId, turn);
+        count("turn");
+      } else if (payloadType === "reasoning") {
+        const text = joinText(payload.summary) ?? joinText(payload.content);
+        if (text) {
+          const turnId = `codex:${threadId}:${item.lineNumber}:reasoning`;
+          turns.push({
+            id: turnId,
+            sourceId: source.id,
+            sessionId,
+            harness: "codex",
+            seq: item.lineNumber * 1_000,
+            role: "assistant",
+            kind: "reasoning",
+            timeMs: parseTimestamp(value.timestamp),
+            text,
+            project,
+            directory: project,
+            citation: { threadId, line: item.lineNumber },
+            hash: hashId([source.id, turnId, text]),
+          });
+          count("turn");
+        }
+      } else if (payloadType === "summary") {
+        const text = joinText(payload.summary);
+        if (text) {
+          const turnId = `codex:${threadId}:${item.lineNumber}:summary`;
+          turns.push({
+            id: turnId,
+            sourceId: source.id,
+            sessionId,
+            harness: "codex",
+            seq: item.lineNumber * 1_000,
+            role: "system",
+            kind: "summary",
+            timeMs: parseTimestamp(value.timestamp),
+            text,
+            project,
+            directory: project,
+            citation: { threadId, line: item.lineNumber },
+            hash: hashId([source.id, turnId, text]),
+          });
+          count("turn");
+        }
+      } else if (payloadType === "web_search_call") {
+        const action = asRecord(payload.action);
+        const query = stringValue(action.query) ?? stringValue(payload.query);
+        const callId = stringValue(payload.call_id) ?? `${item.lineNumber}`;
+        const text = query ? `web_search\n${query}` : "web_search";
+        const turnId = `codex:${threadId}:${item.lineNumber}:web-search`;
+        const turn: TurnRow = {
+          id: turnId,
+          sourceId: source.id,
+          sessionId,
+          harness: "codex",
+          seq: item.lineNumber * 1_000,
+          role: "assistant",
+          kind: "tool",
+          toolName: "web_search",
+          timeMs: parseTimestamp(value.timestamp),
+          text,
+          project,
+          directory: project,
+          citation: { threadId, callId, line: item.lineNumber },
+          hash: hashId([source.id, turnId, text]),
+        };
+        turns.push(turn);
+        callTools.set(callId, "web_search");
+        outputTurns.set(callId, turn);
+        count("turn");
+      } else {
+        count(`unknown:response_item:${payloadType}`);
+      }
+    } else if (type === "event_msg") {
+      const eventType = stringValue(payload.type) ?? "unknown";
+      if (eventType === "user_message" || eventType === "agent_message") {
+        const role = eventType === "user_message" ? "user" : "assistant";
+        const text = stringValue(payload.message) ?? stringValue(payload.text);
+        if (!text) continue;
+        const key = `${role}\u0000${normalizeText(text)}`;
+        if (seen.has(key)) {
+          count("deduped");
+          if (role === "assistant" && payload.memory_citation) {
+            const match = [...turns]
+              .reverse()
+              .find(
+                (turn) =>
+                  turn.role === "assistant" &&
+                  turn.kind === "message" &&
+                  normalizeText(turn.text) === normalizeText(text),
+              );
+            if (match)
+              match.citation = { ...match.citation, memoryCitation: payload.memory_citation };
+          }
+          continue;
+        }
+        const turnId = `codex:${threadId}:${item.lineNumber}:${eventType}`;
+        turns.push({
+          id: turnId,
+          sourceId: source.id,
+          sessionId,
+          harness: "codex",
+          seq: item.lineNumber * 1_000,
+          role,
+          kind: "message",
+          timeMs: parseTimestamp(value.timestamp),
+          text,
+          project,
+          directory: project,
+          citation: {
+            threadId,
+            line: item.lineNumber,
+            event: true,
+            ...(payload.memory_citation ? { memoryCitation: payload.memory_citation } : {}),
+          },
+          hash: hashId([source.id, turnId, text]),
+        });
+        count("turn");
+        remember(role, text);
+        if (role === "user" && title === undefined) title = text.slice(0, 80);
+      } else if (eventType === "exec_command_end") {
+        const callId = stringValue(payload.call_id);
+        const meta = {
+          command: commandArray(payload.command),
+          cwd: stringValue(payload.cwd),
+          parsedCmd: payload.parsed_cmd,
+          exitCode: numberValue(payload.exit_code),
+        };
+        const turn = callId ? outputTurns.get(callId) : undefined;
+        if (turn) {
+          turn.citation = { ...turn.citation, ...meta };
+        } else if (callId) {
+          callMeta.set(callId, meta);
+        }
+        count("metadata");
+      } else if (eventType === "patch_apply_end") {
+        const callId = stringValue(payload.call_id);
+        const turn = callId ? outputTurns.get(callId) : undefined;
+        if (turn) {
+          turn.citation = { ...turn.citation, success: payload.success === true };
+        } else if (callId && callTools.has(callId)) {
+          callMeta.set(callId, { success: payload.success === true });
+        } else {
+          const text = stringValue(payload.stdout) ?? stringValue(payload.stderr) ?? "apply_patch";
+          const turnId = `codex:${threadId}:${item.lineNumber}:patch`;
+          turns.push({
+            id: turnId,
+            sourceId: source.id,
+            sessionId,
+            harness: "codex",
+            seq: item.lineNumber * 1_000,
+            role: "tool",
+            kind: "tool-output",
+            toolName: "apply_patch",
+            timeMs: parseTimestamp(value.timestamp),
+            text,
+            project,
+            directory: project,
+            citation: {
+              threadId,
+              line: item.lineNumber,
+              ...(callId ? { callId } : {}),
+              success: payload.success === true,
+            },
+            hash: hashId([source.id, turnId, text]),
+          });
+          count("turn");
+        }
+        count("metadata");
+      } else if (eventType === "web_search_end") {
+        const callId = stringValue(payload.call_id);
+        const turn = callId ? outputTurns.get(callId) : undefined;
+        if (turn) turn.citation = { ...turn.citation, query: stringValue(payload.query) };
+        count("metadata");
+      } else if (eventType === "task_started") {
+        const started = numberValue(payload.started_at);
+        if (started !== undefined) updateTimes(toMs(started));
+        count("metadata");
+      } else if (eventType === "task_complete" || eventType === "token_count") {
+        count("metadata");
+      } else {
+        count(`unknown:event_msg:${eventType}`);
+      }
+    } else if (type === "compacted" || type === "context_compacted") {
+      const text =
+        stringValue(payload.summary) ?? stringValue(payload.message) ?? stringValue(payload.text);
+      if (text) {
+        const turnId = `codex:${threadId}:${item.lineNumber}:compaction`;
+        turns.push({
+          id: turnId,
+          sourceId: source.id,
+          sessionId,
+          harness: "codex",
+          seq: item.lineNumber * 1_000,
+          role: "system",
+          kind: "summary",
+          timeMs: parseTimestamp(value.timestamp),
+          text,
+          project,
+          directory: project,
+          citation: { threadId, line: item.lineNumber },
+          hash: hashId([source.id, turnId, text]),
+        });
+        count("turn");
+      } else {
+        count("metadata");
+      }
+    } else {
+      count(`unknown:${type}`);
+    }
+
+    if (turns.length >= BATCH_TURNS) {
+      yield emit();
+      turns = [];
+    }
+  }
+
+  yield emit();
+}
+
+/** Creates a read-only Codex transcript adapter for a Codex root. */
+export function createCodexTranscriptAdapter(options: { root: string }): Adapter {
+  return {
+    id: "codex-jsonl",
+    discover: () => discoverCodexTranscripts(options.root),
+    parse: (source, signal) => parseCodexTranscript(source, signal),
   };
 }
 
@@ -593,4 +1090,84 @@ async function walkMarkdown(root: string): Promise<string[]> {
     }
   }
   return paths;
+}
+
+async function walkJsonl(root: string): Promise<string[]> {
+  const entries = await readdir(root, { withFileTypes: true }).catch(() => []);
+  const paths: string[] = [];
+  for (const entry of entries) {
+    if (entry.isSymbolicLink()) continue;
+    const path = join(root, entry.name);
+    if (entry.isDirectory()) {
+      paths.push(...(await walkJsonl(path)));
+    } else if (entry.isFile() && entry.name.endsWith(".jsonl")) {
+      paths.push(path);
+    }
+  }
+  return paths;
+}
+
+function fallbackThreadId(path: string): string {
+  const match = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i.exec(
+    basename(path),
+  );
+  return match?.[0] ?? basename(path, ".jsonl");
+}
+
+function asRecord(value: unknown): Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : {};
+}
+
+function stringValue(value: unknown): string | undefined {
+  return typeof value === "string" && value.trim() !== "" ? value.trim() : undefined;
+}
+
+function normalizeText(value: string): string {
+  return value.replace(/\s+/g, " ").trim().toLowerCase();
+}
+
+function parseTimestamp(value: unknown): number | undefined {
+  if (typeof value !== "string") return undefined;
+  const parsed = Date.parse(value);
+  return Number.isNaN(parsed) ? undefined : parsed;
+}
+
+function joinText(value: unknown): string | undefined {
+  if (typeof value === "string") return value.trim() !== "" ? value : undefined;
+  if (!Array.isArray(value)) return undefined;
+  const parts = value
+    .map((item) => {
+      if (typeof item === "string") return item;
+      return stringValue(asRecord(item).text) ?? "";
+    })
+    .filter((part) => part !== "");
+  return parts.length > 0 ? parts.join("\n") : undefined;
+}
+
+function textValue(value: unknown): string | undefined {
+  if (typeof value === "string") return value;
+  if (Array.isArray(value)) return joinText(value);
+  if (value !== null && typeof value === "object") {
+    const record = asRecord(value);
+    return stringValue(record.text) ?? stringValue(record.output);
+  }
+  return value == null ? undefined : String(value);
+}
+
+function numberValue(value: unknown): number | undefined {
+  if (typeof value === "number" && Number.isFinite(value)) return value;
+  if (typeof value === "string" && value.trim() !== "" && Number.isFinite(Number(value))) {
+    return Number(value);
+  }
+  return undefined;
+}
+
+function commandArray(value: unknown): string[] | undefined {
+  if (Array.isArray(value)) {
+    return value.filter((item): item is string => typeof item === "string");
+  }
+  if (typeof value === "string" && value.trim() !== "") return [value];
+  return undefined;
 }

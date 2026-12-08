@@ -1,0 +1,2 @@
+{"timestamp":"2026-01-01T00:00:00.000Z","type":"session_meta","payload":{"id":"thread-2","timestamp":"2026-01-01T00:00:00.000Z","cwd":"/Users/archive","originator":"codex-tui","source":"cli"}}
+{"timestamp":"2026-01-01T00:00:01.000Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"archived task"}]}}

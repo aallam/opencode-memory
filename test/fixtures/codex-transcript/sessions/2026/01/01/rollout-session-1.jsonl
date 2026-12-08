@@ -1,0 +1,15 @@
+{"timestamp":"2026-01-02T03:00:00.000Z","type":"session_meta","payload":{"id":"thread-1","timestamp":"2026-01-02T03:00:00.000Z","cwd":"/Users/fixture","originator":"codex-tui","cli_version":"1.0.0","source":"cli","model_provider":"openai"}}
+{"timestamp":"2026-01-02T03:00:01.000Z","type":"turn_context","payload":{"turn_id":"turn-1","cwd":"/Users/fixture","timezone":"Europe/Paris","approval_policy":"on-request","model":"gpt-6"}}
+{"timestamp":"2026-01-02T03:00:02.000Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Please inspect the enum"}]}}
+{"timestamp":"2026-01-02T03:00:02.100Z","type":"event_msg","payload":{"type":"user_message","message":"Please inspect the enum"}}
+{"timestamp":"2026-01-02T03:00:03.000Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"I will inspect it."}],"phase":"commentary"}}
+{"timestamp":"2026-01-02T03:00:03.100Z","type":"event_msg","payload":{"type":"agent_message","message":"I will inspect it.","phase":"commentary","memory_citation":{"entries":[{"path":"MEMORY.md","line":10}]}}}
+{"timestamp":"2026-01-02T03:00:04.000Z","type":"response_item","payload":{"type":"reasoning","summary":[{"type":"summary_text","text":"Check the enum."}],"encrypted_content":"secret"}}
+{"timestamp":"2026-01-02T03:00:05.000Z","type":"response_item","payload":{"type":"function_call","name":"exec_command","arguments":"{\"cmd\":\"rg enum\"}","call_id":"call-1"}}
+{"timestamp":"2026-01-02T03:00:05.100Z","type":"event_msg","payload":{"type":"exec_command_end","call_id":"call-1","command":["/bin/zsh","-lc","rg enum"],"cwd":"/Users/fixture","exit_code":0}}
+{"timestamp":"2026-01-02T03:00:06.000Z","type":"response_item","payload":{"type":"function_call_output","call_id":"call-1","output":"enum found"}}
+{"timestamp":"2026-01-02T03:00:07.000Z","type":"response_item","payload":{"type":"web_search_call","action":{"type":"search","query":"terraform enum"},"call_id":"call-2"}}
+{"timestamp":"2026-01-02T03:00:07.100Z","type":"event_msg","payload":{"type":"web_search_end","call_id":"call-2","query":"terraform enum"}}
+{"timestamp":"2026-01-02T03:00:08.000Z","type":"event_msg","payload":{"type":"future_event","detail":"x"}}
+{"timestamp":"2026-01-02T03:00:09.000Z","type":"response_item","payload":{"type":"summary","summary":[{"type":"summary_text","text":"The enum was found."}]}}
+{"timestamp":"2026-01-02T03:00:10.000Z","type":"event_msg","payload":{"type":"patch_apply_end","call_id":"missing-call","stdout":"patch applied","success":true}}
