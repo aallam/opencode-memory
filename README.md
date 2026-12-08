@@ -173,41 +173,12 @@ sources.
 - The nudge line contains no memory content.
 - SQL values are parameterized. Regex searches are scoped and bounded.
 
-## Coexistence with `opencode-session-recall`
-
-Both plugins can run at the same time. They use different tool namespaces (`memory_*` versus the
-other plugin's namespace) and different stores. They share no state and do not write to each other.
-
 ## Troubleshooting
 
-**Search is degraded or `coverage.degraded` is `fts5-unavailable`.** The bundled SQLite does not
-have FTS5. The plugin falls back to bounded substring search. Results still work, but ranking is
-slower.
-
-**The store cannot open.** `memory_sources` and store-backed calls return the open failure. Check
-that the cache directory is writable, or set `storePath`.
-
-**Schema mismatch.** OpenCode, Claude or Codex changed its storage format. The adapter reports the
-mismatch in `memory_sources` instead of guessing.
-
-**The index is stale.** Check `memory_sources` for `index.indexing`, `lastScanAt`, and per-source
-`error` values. The writer retries on the next poll.
-
-**A source is locked.** SQLite sources are opened read-only with a short busy timeout. Close the
-other process or wait for the next poll.
-
-**Search returns `coverage.capped`.** The candidate window or the regex time budget was reached. Use
-a more specific query, project scope, or literal matching.
-
-## Reset the index
-
-Stop every OpenCode process, delete the derived index, and start OpenCode again:
-
-```sh
-rm ~/.cache/opencode-memory/index.db
-```
-
-The next run rebuilds the index from the source stores. Source data is never touched.
+See
+[TROUBLESHOOTING.md](https://github.com/aallam/opencode-memory/blob/main/TROUBLESHOOTING.md) for
+degraded search, store errors, schema mismatches, stale or locked sources, capped results, and index
+reset steps.
 
 ## Contributing
 
