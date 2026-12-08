@@ -1,6 +1,7 @@
 # opencode-memory
 
-Cross-harness memory and transcript recall for OpenCode v2.
+Cross-harness memory and transcript recall for OpenCode v2. Published as
+`@aallam/opencode-memory`.
 
 The plugin indexes curated memory and raw transcripts from OpenCode, Claude Code and Codex into a
 local SQLite index, then exposes the index through seven `memory_*` tools. It is read-only: it never
@@ -43,14 +44,14 @@ The derived index lives at `~/.cache/opencode-memory/index.db`. Source files rem
 OpenCode v2 only:
 
 ```sh
-opencode plugin add opencode-memory
+opencode plugin add @aallam/opencode-memory
 ```
 
 Or add it to the plugin configuration:
 
 ```json
 {
-  "plugins": [{ "package": "opencode-memory" }]
+  "plugins": [{ "package": "@aallam/opencode-memory" }]
 }
 ```
 
@@ -202,6 +203,23 @@ rm ~/.cache/opencode-memory/index.db
 ```
 
 The next run rebuilds the index from the source stores. Source data is never touched.
+
+## Releasing
+
+The package publishes through GitHub Actions on a `v*` tag using npm trusted publishing.
+
+```sh
+npm version patch
+git push --follow-tags
+```
+
+The `publish` workflow runs `npm ci`, `npm run check`, verifies that the tag matches the package
+version, and publishes with provenance. Configure the npm trusted publisher for repository
+`aallam/opencode-memory`, workflow `publish.yml`, and environment `npm`.
+
+For the first publish, run `npm publish --access public` locally or use a one-time token. After the
+package exists, add the trusted publisher in the npm package settings. Later tags publish without an
+npm token. Provenance requires the GitHub repository to be public.
 
 ## Development
 

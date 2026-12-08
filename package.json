@@ -1,12 +1,30 @@
 {
-  "name": "opencode-memory",
-  "version": "0.0.0",
+  "name": "@aallam/opencode-memory",
+  "version": "0.1.0",
   "description": "Cross-harness memory and transcript recall for OpenCode v2",
   "type": "module",
   "license": "MIT",
   "engines": {
     "node": ">=22.5"
   },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/aallam/opencode-memory.git"
+  },
+  "homepage": "https://github.com/aallam/opencode-memory#readme",
+  "bugs": {
+    "url": "https://github.com/aallam/opencode-memory/issues"
+  },
+  "keywords": [
+    "opencode",
+    "opencode-plugin",
+    "memory",
+    "recall",
+    "claude",
+    "codex",
+    "sqlite",
+    "transcripts"
+  ],
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",
@@ -16,6 +34,9 @@
   "files": [
     "dist"
   ],
+  "publishConfig": {
+    "access": "public"
+  },
   "scripts": {
     "build": "tsup",
     "typecheck": "tsc --noEmit",
@@ -23,7 +44,8 @@
     "format": "prettier . --write",
     "format:check": "prettier . --check",
     "lint": "eslint .",
-    "check": "npm run format:check && npm run lint && npm run typecheck && npm run test && npm run build && npm pack --dry-run"
+    "check": "npm run format:check && npm run lint && npm run typecheck && npm run test && npm run build && npm pack --dry-run",
+    "prepublishOnly": "npm run build"
   },
   "dependencies": {
     "@opencode/plugin": "2.4.5",
