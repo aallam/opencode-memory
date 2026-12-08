@@ -25,6 +25,8 @@ jobs:
           node-version: 24
           registry-url: https://registry.npmjs.org
           cache: npm
+      - name: Use npm with staged publishing
+        run: npm install --global "npm@^11.15.0"
       - run: npm ci
       - run: npm run check
       - name: Verify tag matches package version
@@ -32,4 +34,10 @@ jobs:
         run: |
           version="$(node -p "require('./package.json').version")"
           test "v$version" = "$GITHUB_REF_NAME"
-      - run: npm publish --access public --provenance
+      - name: Stage package for approval
+        run: npm stage publish --access public --provenance
+      - name: Report approval step
+        run: |
+          echo "Approve the staged @aallam/opencode-memory version with:"
+          echo "  npm stage list @aallam/opencode-memory"
+          echo "  npm stage approve <stage-id>"

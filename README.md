@@ -206,20 +206,33 @@ The next run rebuilds the index from the source stores. Source data is never tou
 
 ## Releasing
 
-The package publishes through GitHub Actions on a `v*` tag using npm trusted publishing.
+Releases use staged publishing through GitHub Actions and npm trusted publishing. A `v*` tag stages
+the package; a maintainer reviews and approves it with 2FA before it becomes public.
 
 ```sh
 npm version patch
 git push --follow-tags
 ```
 
-The `publish` workflow runs `npm ci`, `npm run check`, verifies that the tag matches the package
-version, and publishes with provenance. Configure the npm trusted publisher for repository
-`aallam/opencode-memory`, workflow `publish.yml`, and environment `npm`.
+The `publish` workflow installs an npm version that supports staged publishing, runs `npm ci` and
+`npm run check`, verifies that the tag matches the package version, and runs `npm stage publish`
+with provenance.
 
-For the first publish, run `npm publish --access public` locally or use a one-time token. After the
-package exists, add the trusted publisher in the npm package settings. Later tags publish without an
-npm token. Provenance requires the GitHub repository to be public.
+Review and approve the staged version:
+
+```sh
+npm stage list @aallam/opencode-memory
+npm stage view <stage-id>
+npm stage download <stage-id>
+npm stage approve <stage-id>
+```
+
+Approval requires npm CLI 11.15.0 or later and 2FA. You can also approve from the **Staged Packages**
+tab on npmjs.com.
+
+Configure the npm trusted publisher for repository `aallam/opencode-memory`, workflow `publish.yml`,
+and environment `npm`. Leave **Allow npm publish** unchecked so the workflow can only stage packages;
+`npm stage publish` is always allowed. Provenance requires the GitHub repository to be public.
 
 ## Development
 
