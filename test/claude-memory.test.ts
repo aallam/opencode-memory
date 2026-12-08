@@ -1,16 +1,16 @@
 import { fileURLToPath } from "node:url";
 import { describe, expect, test } from "vitest";
 import { createClaudeMemoryAdapter } from "../src/adapters/claude";
-import type { Adapter, ParseBatch } from "../src/adapters/types";
+import type { Adapter, ParseBatch, SourceRef } from "../src/adapters/types";
 import { normalizeProject } from "../src/paths";
 
 const fixtureRoot = fileURLToPath(new URL("./fixtures/claude-memory/", import.meta.url));
 
 async function collect(adapter: Adapter): Promise<{
-  sources: Awaited<ReturnType<Adapter["discover"]>>;
+  sources: SourceRef[];
   batches: ParseBatch[];
 }> {
-  const sources = await adapter.discover();
+  const sources = (await adapter.discover()).sources;
   const batches: ParseBatch[] = [];
   for (const source of sources) {
     for await (const batch of adapter.parse(source)) batches.push(batch);

@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, test } from "vitest";
 import { createInstructionsAdapter, discoverInstructions } from "../src/adapters/instructions";
-import type { Adapter, ParseBatch } from "../src/adapters/types";
+import type { Adapter, ParseBatch, SourceRef } from "../src/adapters/types";
 
 const fixtureRoot = fileURLToPath(new URL("./fixtures/instructions/", import.meta.url));
 const home = join(fixtureRoot, "home");
@@ -19,10 +19,10 @@ afterEach(async () => {
 });
 
 async function collect(adapter: Adapter): Promise<{
-  sources: Awaited<ReturnType<Adapter["discover"]>>;
+  sources: SourceRef[];
   batches: ParseBatch[];
 }> {
-  const sources = await adapter.discover();
+  const sources = (await adapter.discover()).sources;
   const batches: ParseBatch[] = [];
   for (const source of sources) {
     for await (const batch of adapter.parse(source)) batches.push(batch);
@@ -76,7 +76,8 @@ describe("instruction adapter", () => {
   });
 
   test("deduplicates the same file reached from overlapping roots", async () => {
-    const sources = await discoverInstructions([project, project, join(project, ".")], home);
+    const sources = (await discoverInstructions([project, project, join(project, ".")], home))
+      .sources;
     const matches = sources.filter((source) => source.path === join(project, "AGENTS.md"));
     expect(matches).toHaveLength(1);
   });
@@ -87,7 +88,7 @@ describe("instruction adapter", () => {
     const linkedProject = join(dir, "linked-project");
     await symlink(project, linkedProject, "dir");
 
-    const sources = await discoverInstructions([project, linkedProject], home);
+    const sources = (await discoverInstructions([project, linkedProject], home)).sources;
     const matches = sources.filter((source) => source.path === join(project, "AGENTS.md"));
     expect(matches).toHaveLength(1);
   });

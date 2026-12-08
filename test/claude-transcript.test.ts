@@ -15,10 +15,10 @@ const fixtureRoot = fileURLToPath(new URL("./fixtures/claude-transcript/", impor
 const dirs: string[] = [];
 
 async function collect(adapter: Adapter): Promise<{
-  sources: Awaited<ReturnType<Adapter["discover"]>>;
+  sources: SourceRef[];
   batches: ParseBatch[];
 }> {
-  const sources = await adapter.discover();
+  const sources = (await adapter.discover()).sources;
   const batches: ParseBatch[] = [];
   for (const source of sources) {
     for await (const batch of adapter.parse(source)) batches.push(batch);
@@ -51,7 +51,7 @@ describe("Claude transcript adapter", () => {
   });
 
   test("indexes tool use, tool results and reasoning", async () => {
-    const sources = await discoverClaudeTranscripts(fixtureRoot);
+    const sources = (await discoverClaudeTranscripts(fixtureRoot)).sources;
     const source = sources.find((item) => item.path.endsWith("session-1.jsonl"));
     expect(source).toBeDefined();
     if (!source) return;
@@ -82,7 +82,7 @@ describe("Claude transcript adapter", () => {
   });
 
   test("links a subagent transcript to its parent session", async () => {
-    const sources = await discoverClaudeTranscripts(fixtureRoot);
+    const sources = (await discoverClaudeTranscripts(fixtureRoot)).sources;
     const source = sources.find((item) => item.path.endsWith("agent-child.jsonl"));
     expect(source).toBeDefined();
     if (!source) return;
@@ -147,7 +147,7 @@ describe("Claude transcript adapter", () => {
   });
 
   test("uses cwd over the decoded project slug", async () => {
-    const sources = await discoverClaudeTranscripts(fixtureRoot);
+    const sources = (await discoverClaudeTranscripts(fixtureRoot)).sources;
     const source = sources.find((item) => item.path.includes("-lossy-path"));
     expect(source).toBeDefined();
     if (!source) return;

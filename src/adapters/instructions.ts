@@ -3,7 +3,7 @@ import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { hashId } from "../bounded";
 import { normalizeProject } from "../paths";
-import type { Adapter, DocRow, ParseBatch, SourceRef } from "./types";
+import type { Adapter, Discovery, DocRow, ParseBatch, SkippedSource, SourceRef } from "./types";
 
 const MAX_INSTRUCTION_BYTES = 4 * 1024 * 1024;
 
@@ -14,7 +14,7 @@ const MAX_INSTRUCTION_BYTES = 4 * 1024 * 1024;
 export async function discoverInstructions(
   projectRoots: string[],
   home = homedir(),
-): Promise<SourceRef[]> {
+): Promise<Discovery> {
   const candidates = new Map<string, "global" | "project">();
 
   const add = (path: string, scope: "global" | "project") => {
@@ -46,12 +46,27 @@ export async function discoverInstructions(
 
   const seen = new Set<string>();
   const sources: SourceRef[] = [];
+  const skipped: SkippedSource[] = [];
   for (const [candidate, scope] of [...candidates.entries()].sort(([left], [right]) =>
     left.localeCompare(right),
   )) {
-    const info = await lstat(candidate).catch(() => undefined);
-    if (!info || !info.isFile() || info.isSymbolicLink()) continue;
-    const resolved = await realpath(candidate).catch(() => candidate);
+    const info = await lstat(candidate).catch((error: unknown) => {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+        skipped.push({ path: candidate, reason: "unreadable" });
+      }
+      return undefined;
+    });
+    if (!info) continue;
+    if (info.isSymbolicLink()) {
+      skipped.push({ path: candidate, reason: "symlink" });
+      continue;
+    }
+    if (!info.isFile()) continue;
+    const resolved = await realpath(candidate).catch(() => undefined);
+    if (!resolved) {
+      skipped.push({ path: candidate, reason: "unreadable" });
+      continue;
+    }
     if (seen.has(resolved)) continue;
     seen.add(resolved);
     sources.push({
@@ -65,7 +80,7 @@ export async function discoverInstructions(
     });
   }
 
-  return sources;
+  return { sources, skipped };
 }
 
 /** Parses one instruction file into a shared instruction document. */

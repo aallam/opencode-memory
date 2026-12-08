@@ -10,10 +10,10 @@ import type { Adapter, ParseBatch, SourceRef } from "../src/adapters/types";
 const fixtureRoot = fileURLToPath(new URL("./fixtures/codex-transcript/", import.meta.url));
 
 async function collect(adapter: Adapter): Promise<{
-  sources: Awaited<ReturnType<Adapter["discover"]>>;
+  sources: SourceRef[];
   batches: ParseBatch[];
 }> {
-  const sources = await adapter.discover();
+  const sources = (await adapter.discover()).sources;
   const batches: ParseBatch[] = [];
   for (const source of sources) {
     for await (const batch of adapter.parse(source)) batches.push(batch);
@@ -28,7 +28,7 @@ async function parseSource(source: SourceRef): Promise<ParseBatch[]> {
 }
 
 async function sessionSource(): Promise<SourceRef> {
-  const sources = await discoverCodexTranscripts(fixtureRoot);
+  const sources = (await discoverCodexTranscripts(fixtureRoot)).sources;
   const source = sources.find((item) => item.path.endsWith("rollout-session-1.jsonl"));
   if (!source) throw new Error("missing Codex session fixture");
   return source;
@@ -149,7 +149,7 @@ describe("Codex transcript adapter", () => {
   });
 
   test("parses an archived rollout", async () => {
-    const sources = await discoverCodexTranscripts(fixtureRoot);
+    const sources = (await discoverCodexTranscripts(fixtureRoot)).sources;
     const source = sources.find((item) => item.path.includes("archived_sessions"));
     expect(source).toBeDefined();
     if (!source) return;

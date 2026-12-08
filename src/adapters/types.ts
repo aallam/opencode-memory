@@ -15,6 +15,21 @@ export type SourceKind =
   | "codex-memory"
   | "instructions";
 
+/** Why discovery excluded a candidate path. */
+export type SkipReason = "symlink" | "unreadable" | "too-large" | "too-many" | "unsupported";
+
+/** A candidate path that discovery could not index. */
+export interface SkippedSource {
+  path: string;
+  reason: SkipReason;
+}
+
+/** What one adapter found: parseable sources and explicitly skipped candidates. */
+export interface Discovery {
+  sources: SourceRef[];
+  skipped: SkippedSource[];
+}
+
 /** One discovered file or database that an adapter can parse. */
 export interface SourceRef {
   id: string;
@@ -40,6 +55,6 @@ export interface ParseBatch {
 /** A read-only adapter over one family of source files. */
 export interface Adapter {
   readonly id: string;
-  discover(): Promise<SourceRef[]>;
+  discover(): Promise<Discovery>;
   parse(source: SourceRef, signal?: AbortSignal): AsyncGenerator<ParseBatch>;
 }

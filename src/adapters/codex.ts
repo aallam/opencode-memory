@@ -6,10 +6,12 @@ import { openSqliteReadOnly } from "../runtime/sqlite";
 import { readJsonlHead, readJsonlLines } from "./jsonl";
 import type {
   Adapter,
+  Discovery,
   DocRow,
   EvidenceRow,
   ParseBatch,
   SessionRow,
+  SkippedSource,
   SourceRef,
   TurnRow,
 } from "./types";
@@ -25,15 +27,28 @@ const BATCH_TURNS = 200;
 export async function discoverCodexMemory(
   root: string,
   options: { sqliteThreads?: Map<string, number> } = {},
-): Promise<SourceRef[]> {
+): Promise<Discovery> {
   const memories = join(root, "memories");
   const sqlitePath = join(root, "memories_1.sqlite");
   const sqliteThreads = options.sqliteThreads ?? (await readSqliteThreads(sqlitePath));
   const sources: SourceRef[] = [];
+  const skipped: SkippedSource[] = [];
 
   const addFile = async (path: string, kind: "codex-memory") => {
     const info = await lstat(path).catch(() => undefined);
-    if (!info || !info.isFile() || info.isSymbolicLink()) return;
+    if (!info) {
+      skipped.push({ path, reason: "unreadable" });
+      return;
+    }
+    if (info.isSymbolicLink()) {
+      skipped.push({ path, reason: "symlink" });
+      return;
+    }
+    if (!info.isFile()) return;
+    if (info.size > MAX_MEMORY_BYTES) {
+      skipped.push({ path, reason: "too-large" });
+      return;
+    }
     sources.push({
       id: `codex-memory:${relative(memories, path).split(sep).join("/")}`,
       harness: "codex",
@@ -55,7 +70,19 @@ export async function discoverCodexMemory(
     if (!entry.isFile() || entry.isSymbolicLink() || !entry.name.endsWith(".md")) continue;
     const path = join(rolloutDir, entry.name);
     const info = await lstat(path).catch(() => undefined);
-    if (!info || !info.isFile() || info.isSymbolicLink()) continue;
+    if (!info) {
+      skipped.push({ path, reason: "unreadable" });
+      continue;
+    }
+    if (info.isSymbolicLink()) {
+      skipped.push({ path, reason: "symlink" });
+      continue;
+    }
+    if (!info.isFile()) continue;
+    if (info.size > MAX_MEMORY_BYTES) {
+      skipped.push({ path, reason: "too-large" });
+      continue;
+    }
     const header = await readHeader(path);
     const threadId = header.thread_id;
     if (threadId && sqliteThreads.has(threadId)) continue;
@@ -71,12 +98,14 @@ export async function discoverCodexMemory(
   }
 
   const extensionRoot = join(memories, "extensions");
-  for (const path of await walkMarkdown(extensionRoot)) {
+  for (const path of await walkMarkdown(extensionRoot, skipped)) {
     await addFile(path, "codex-memory");
   }
 
   const sqlite = await lstat(sqlitePath).catch(() => undefined);
-  if (sqlite?.isFile() && !sqlite.isSymbolicLink()) {
+  if (sqlite?.isSymbolicLink()) {
+    skipped.push({ path: sqlitePath, reason: "symlink" });
+  } else if (sqlite?.isFile()) {
     sources.push({
       id: "codex-sqlite:memories",
       harness: "codex",
@@ -88,7 +117,10 @@ export async function discoverCodexMemory(
     });
   }
 
-  return sources.sort((left, right) => left.path.localeCompare(right.path));
+  return {
+    sources: sources.sort((left, right) => left.path.localeCompare(right.path)),
+    skipped,
+  };
 }
 
 /** Parses one Codex memory file or the memory SQLite database. */
@@ -152,11 +184,20 @@ export function createCodexMemoryAdapter(options: { root: string }): Adapter {
 }
 
 /** Discovers Codex session rollouts under `sessions/` and `archived_sessions/`. */
-export async function discoverCodexTranscripts(root: string): Promise<SourceRef[]> {
+export async function discoverCodexTranscripts(root: string): Promise<Discovery> {
   const sources: SourceRef[] = [];
+  const skipped: SkippedSource[] = [];
   const add = async (path: string) => {
     const info = await lstat(path).catch(() => undefined);
-    if (!info || !info.isFile() || info.isSymbolicLink()) return;
+    if (!info) {
+      skipped.push({ path, reason: "unreadable" });
+      return;
+    }
+    if (info.isSymbolicLink()) {
+      skipped.push({ path, reason: "symlink" });
+      return;
+    }
+    if (!info.isFile()) return;
     sources.push({
       id: `codex-jsonl:${relative(root, path).split(sep).join("/")}`,
       harness: "codex",
@@ -169,10 +210,13 @@ export async function discoverCodexTranscripts(root: string): Promise<SourceRef[
   };
 
   for (const directory of [join(root, "sessions"), join(root, "archived_sessions")]) {
-    for (const path of await walkJsonl(directory)) await add(path);
+    for (const path of await walkJsonl(directory, skipped)) await add(path);
   }
 
-  return sources.sort((left, right) => left.path.localeCompare(right.path));
+  return {
+    sources: sources.sort((left, right) => left.path.localeCompare(right.path)),
+    skipped,
+  };
 }
 
 /**
@@ -1077,14 +1121,17 @@ function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
-async function walkMarkdown(root: string): Promise<string[]> {
+async function walkMarkdown(root: string, skipped: SkippedSource[]): Promise<string[]> {
   const entries = await readdir(root, { withFileTypes: true }).catch(() => []);
   const paths: string[] = [];
   for (const entry of entries) {
-    if (entry.isSymbolicLink()) continue;
     const path = join(root, entry.name);
+    if (entry.isSymbolicLink()) {
+      skipped.push({ path, reason: "symlink" });
+      continue;
+    }
     if (entry.isDirectory()) {
-      paths.push(...(await walkMarkdown(path)));
+      paths.push(...(await walkMarkdown(path, skipped)));
     } else if (entry.isFile() && entry.name.endsWith(".md")) {
       paths.push(path);
     }
@@ -1092,14 +1139,17 @@ async function walkMarkdown(root: string): Promise<string[]> {
   return paths;
 }
 
-async function walkJsonl(root: string): Promise<string[]> {
+async function walkJsonl(root: string, skipped: SkippedSource[]): Promise<string[]> {
   const entries = await readdir(root, { withFileTypes: true }).catch(() => []);
   const paths: string[] = [];
   for (const entry of entries) {
-    if (entry.isSymbolicLink()) continue;
     const path = join(root, entry.name);
+    if (entry.isSymbolicLink()) {
+      skipped.push({ path, reason: "symlink" });
+      continue;
+    }
     if (entry.isDirectory()) {
-      paths.push(...(await walkJsonl(path)));
+      paths.push(...(await walkJsonl(path, skipped)));
     } else if (entry.isFile() && entry.name.endsWith(".jsonl")) {
       paths.push(path);
     }

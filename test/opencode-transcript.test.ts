@@ -19,10 +19,10 @@ async function newDb(): Promise<string> {
 }
 
 async function collect(adapter: Adapter): Promise<{
-  sources: Awaited<ReturnType<Adapter["discover"]>>;
+  sources: SourceRef[];
   batches: ParseBatch[];
 }> {
-  const sources = await adapter.discover();
+  const sources = (await adapter.discover()).sources;
   const batches: ParseBatch[] = [];
   for (const source of sources) {
     for await (const batch of adapter.parse(source)) batches.push(batch);
@@ -58,7 +58,7 @@ describe("OpenCode transcript adapter", () => {
   });
 
   test("maps messages and parts into turns", async () => {
-    const source = (await discoverOpencode(await newDb()))[0];
+    const source = (await discoverOpencode(await newDb())).sources[0];
     expect(source).toBeDefined();
     if (!source) return;
 
@@ -85,7 +85,7 @@ describe("OpenCode transcript adapter", () => {
   });
 
   test("captures tool input, output and citation metadata", async () => {
-    const source = (await discoverOpencode(await newDb()))[0];
+    const source = (await discoverOpencode(await newDb())).sources[0];
     expect(source).toBeDefined();
     if (!source) return;
 
@@ -105,7 +105,7 @@ describe("OpenCode transcript adapter", () => {
   });
 
   test("includes archived sessions", async () => {
-    const source = (await discoverOpencode(await newDb()))[0];
+    const source = (await discoverOpencode(await newDb())).sources[0];
     expect(source).toBeDefined();
     if (!source) return;
 
@@ -122,7 +122,7 @@ describe("OpenCode transcript adapter", () => {
 
   test("returns no turns when nothing changed", async () => {
     const path = await newDb();
-    const source = (await discoverOpencode(path))[0];
+    const source = (await discoverOpencode(path)).sources[0];
     expect(source).toBeDefined();
     if (!source) return;
 
@@ -139,7 +139,7 @@ describe("OpenCode transcript adapter", () => {
     const before = createHash("sha1")
       .update(await readFile(path))
       .digest("hex");
-    const source = (await discoverOpencode(path))[0];
+    const source = (await discoverOpencode(path)).sources[0];
     expect(source).toBeDefined();
     if (!source) return;
 
@@ -152,7 +152,7 @@ describe("OpenCode transcript adapter", () => {
 
   test("resumes from the stored session sequence", async () => {
     const path = await newDb();
-    const source = (await discoverOpencode(path))[0];
+    const source = (await discoverOpencode(path)).sources[0];
     expect(source).toBeDefined();
     if (!source) return;
 
@@ -198,7 +198,7 @@ describe("OpenCode transcript adapter", () => {
     opened.db.exec("CREATE TABLE session_v2 (id TEXT PRIMARY KEY)");
     opened.db.close();
 
-    const source = (await discoverOpencode(path))[0];
+    const source = (await discoverOpencode(path)).sources[0];
     expect(source).toBeDefined();
     if (!source) return;
 

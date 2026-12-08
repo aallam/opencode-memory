@@ -106,6 +106,7 @@ export interface Store {
   setMeta(key: string, value: string): void;
   listSources(): SourceRow[];
   upsertSource(row: SourceRow): void;
+  setSourceError(id: string, error: string | null): void;
   deleteSource(id: string): void;
   updateSourceCheckpoint(
     id: string,
@@ -383,6 +384,10 @@ function createStore(path: string, db: SqliteDb, fts5: boolean): Store {
         error: row.error,
         stats: parseJson<Record<string, number>>(row.stats, {}),
       }));
+    },
+
+    setSourceError(id, error) {
+      db.run("UPDATE sources SET error = ? WHERE id = ?", [error, id]);
     },
 
     deleteSource(id) {

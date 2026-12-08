@@ -7,10 +7,12 @@ import { normalizeProject } from "../paths";
 import { readJsonlHead, readJsonlLines } from "./jsonl";
 import type {
   Adapter,
+  Discovery,
   DocRow,
   EvidenceRow,
   ParseBatch,
   SessionRow,
+  SkippedSource,
   SourceRef,
   TurnRow,
 } from "./types";
@@ -23,17 +25,30 @@ const BATCH_TURNS = 200;
  * Discovers Claude Code's per-project auto-memory files under
  * `<root>/projects/<slug>/memory/`.
  */
-export async function discoverClaudeMemory(root: string): Promise<SourceRef[]> {
+export async function discoverClaudeMemory(root: string): Promise<Discovery> {
   const projectsRoot = join(root, "projects");
   const projects = await readdir(projectsRoot, { withFileTypes: true }).catch(() => []);
   const sources: SourceRef[] = [];
+  const skipped: SkippedSource[] = [];
 
   for (const project of projects) {
     if (!project.isDirectory() || project.isSymbolicLink()) continue;
     const memoryDir = join(projectsRoot, project.name, "memory");
-    for (const path of await walkClaudeMemoryFiles(memoryDir)) {
+    for (const path of await walkClaudeMemoryFiles(memoryDir, skipped)) {
       const info = await lstat(path).catch(() => undefined);
-      if (!info || !info.isFile() || info.isSymbolicLink()) continue;
+      if (!info) {
+        skipped.push({ path, reason: "unreadable" });
+        continue;
+      }
+      if (info.isSymbolicLink()) {
+        skipped.push({ path, reason: "symlink" });
+        continue;
+      }
+      if (!info.isFile()) continue;
+      if (info.size > MAX_MEMORY_BYTES) {
+        skipped.push({ path, reason: "too-large" });
+        continue;
+      }
       sources.push({
         id: `claude-memory:${project.name}:${relative(memoryDir, path).split(sep).join("/")}`,
         harness: "claude",
@@ -46,7 +61,10 @@ export async function discoverClaudeMemory(root: string): Promise<SourceRef[]> {
     }
   }
 
-  return sources.sort((left, right) => left.path.localeCompare(right.path));
+  return {
+    sources: sources.sort((left, right) => left.path.localeCompare(right.path)),
+    skipped,
+  };
 }
 
 /**
@@ -139,14 +157,23 @@ export function createClaudeMemoryAdapter(options: { root: string }): Adapter {
 }
 
 /** Discovers top-level and subagent Claude Code JSONL transcripts. */
-export async function discoverClaudeTranscripts(root: string): Promise<SourceRef[]> {
+export async function discoverClaudeTranscripts(root: string): Promise<Discovery> {
   const projectsRoot = join(root, "projects");
   const projects = await readdir(projectsRoot, { withFileTypes: true }).catch(() => []);
   const sources: SourceRef[] = [];
+  const skipped: SkippedSource[] = [];
 
   const add = async (path: string) => {
     const info = await lstat(path).catch(() => undefined);
-    if (!info || !info.isFile() || info.isSymbolicLink()) return;
+    if (!info) {
+      skipped.push({ path, reason: "unreadable" });
+      return;
+    }
+    if (info.isSymbolicLink()) {
+      skipped.push({ path, reason: "symlink" });
+      return;
+    }
+    if (!info.isFile()) return;
     sources.push({
       id: `claude-jsonl:${relative(projectsRoot, path).split(sep).join("/")}`,
       harness: "claude",
@@ -178,7 +205,10 @@ export async function discoverClaudeTranscripts(root: string): Promise<SourceRef
     }
   }
 
-  return sources.sort((left, right) => left.path.localeCompare(right.path));
+  return {
+    sources: sources.sort((left, right) => left.path.localeCompare(right.path)),
+    skipped,
+  };
 }
 
 /**
@@ -552,14 +582,17 @@ function claudeMemoryLayout(path: string): {
   return { memoryDir, projectDir, slug: basename(projectDir) };
 }
 
-async function walkClaudeMemoryFiles(dir: string): Promise<string[]> {
+async function walkClaudeMemoryFiles(dir: string, skipped: SkippedSource[]): Promise<string[]> {
   const entries = await readdir(dir, { withFileTypes: true }).catch(() => []);
   const files: string[] = [];
   for (const entry of entries) {
-    if (entry.isSymbolicLink()) continue;
     const path = join(dir, entry.name);
+    if (entry.isSymbolicLink()) {
+      skipped.push({ path, reason: "symlink" });
+      continue;
+    }
     if (entry.isDirectory()) {
-      files.push(...(await walkClaudeMemoryFiles(path)));
+      files.push(...(await walkClaudeMemoryFiles(path, skipped)));
     } else if (entry.isFile() && entry.name.endsWith(".md")) {
       files.push(path);
     }

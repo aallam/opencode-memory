@@ -9,7 +9,7 @@ import {
   discoverCodexMemory,
   parseCodexMemory,
 } from "../src/adapters/codex";
-import type { Adapter, ParseBatch } from "../src/adapters/types";
+import type { Adapter, ParseBatch, SourceRef } from "../src/adapters/types";
 import { openSqlite, openSqliteReadOnly } from "../src/runtime/sqlite";
 
 const fixtureRoot = fileURLToPath(new URL("./fixtures/codex-memory/", import.meta.url));
@@ -24,10 +24,10 @@ async function copyFixture(): Promise<string> {
 }
 
 async function collect(adapter: Adapter): Promise<{
-  sources: Awaited<ReturnType<Adapter["discover"]>>;
+  sources: SourceRef[];
   batches: ParseBatch[];
 }> {
-  const sources = await adapter.discover();
+  const sources = (await adapter.discover()).sources;
   const batches: ParseBatch[] = [];
   for (const source of sources) {
     for await (const batch of adapter.parse(source)) batches.push(batch);
@@ -128,7 +128,7 @@ describe("Codex memory adapter", () => {
     const root = await copyFixture();
     const dbPath = await createMemoryDb(root);
 
-    const sources = await discoverCodexMemory(root);
+    const sources = (await discoverCodexMemory(root)).sources;
     expect(sources.some((source) => source.id === "codex-sqlite:memories")).toBe(true);
     expect(sources.some((source) => source.path.includes("rollout_summaries"))).toBe(false);
 
@@ -179,7 +179,7 @@ describe("Codex memory adapter", () => {
       .update(await readFile(dbPath))
       .digest("hex");
 
-    const sources = await discoverCodexMemory(root);
+    const sources = (await discoverCodexMemory(root)).sources;
     const sqliteSource = sources.find((source) => source.kind === "codex-sqlite");
     expect(sqliteSource).toBeDefined();
     if (!sqliteSource) return;

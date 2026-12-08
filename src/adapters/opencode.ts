@@ -3,26 +3,46 @@ import { resolve } from "node:path";
 import { hashId } from "../bounded";
 import { normalizeProject } from "../paths";
 import { openSqliteReadOnly } from "../runtime/sqlite";
-import type { Adapter, ParseBatch, SessionRow, SourceRef, TurnRow } from "./types";
+import type {
+  Adapter,
+  Discovery,
+  ParseBatch,
+  SessionRow,
+  SkippedSource,
+  SourceRef,
+  TurnRow,
+} from "./types";
 
 const SCHEMA_TABLES = ["session_v2", "session_message", "session_part"] as const;
 
 /** Discovers OpenCode's v2 history database as a single source. */
-export async function discoverOpencode(dbPath: string): Promise<SourceRef[]> {
+export async function discoverOpencode(dbPath: string): Promise<Discovery> {
   const path = resolve(dbPath);
-  const info = await lstat(path).catch(() => undefined);
-  if (!info || !info.isFile() || info.isSymbolicLink()) return [];
-  return [
-    {
-      id: "opencode:db",
-      harness: "opencode",
-      kind: "opencode-db",
-      path,
-      mtimeMs: info.mtimeMs,
-      size: info.size,
-      checkpoint: {},
-    },
-  ];
+  const skipped: SkippedSource[] = [];
+  const info = await lstat(path).catch((error: unknown) => {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+      skipped.push({ path, reason: "unreadable" });
+    }
+    return undefined;
+  });
+  if (!info) return { sources: [], skipped };
+  if (info.isSymbolicLink()) return { sources: [], skipped: [{ path, reason: "symlink" }] };
+  if (!info.isFile()) return { sources: [], skipped };
+
+  return {
+    sources: [
+      {
+        id: "opencode:db",
+        harness: "opencode",
+        kind: "opencode-db",
+        path,
+        mtimeMs: info.mtimeMs,
+        size: info.size,
+        checkpoint: {},
+      },
+    ],
+    skipped,
+  };
 }
 
 /**
