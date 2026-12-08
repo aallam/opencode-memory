@@ -9,6 +9,8 @@ export interface SourceCheckpoint {
   byteOffset?: number;
   lineOffset?: number;
   lastSeq?: number;
+  lastSeqBySession?: Record<string, number>;
+  maxArchivedAt?: number;
   maxGeneratedAt?: number;
   maxTimeUpdated?: number;
 }
