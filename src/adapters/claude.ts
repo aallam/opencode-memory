@@ -19,6 +19,7 @@ import type {
 
 const MAX_MEMORY_BYTES = 4 * 1024 * 1024;
 const MAX_LINE_BYTES = 1024 * 1024;
+const MAX_PAGE_IDS = 500;
 const BATCH_TURNS = 200;
 
 /**
@@ -98,7 +99,13 @@ export async function* parseClaudeMemory(
     modified: stringValue(metadata.modified),
     ...(originSessionId ? { originSessionId } : {}),
   };
-  if (isIndex) citation.pageIDs = extractPageIDs(parsed.body, slug);
+  if (isIndex) {
+    const pageIDs = extractPageIDs(parsed.body, slug);
+    citation.pageIDs = pageIDs.slice(0, MAX_PAGE_IDS);
+    if (pageIDs.length > MAX_PAGE_IDS) {
+      citation.pageIDsOmitted = pageIDs.length - MAX_PAGE_IDS;
+    }
+  }
 
   const doc: DocRow = {
     id,

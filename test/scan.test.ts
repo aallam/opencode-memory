@@ -209,4 +209,81 @@ describe("scan orchestration", () => {
     expect(store.listSources().map((row) => row.id)).toEqual([first.id]);
     expect(store.getMeta("last_scan_skipped")).toContain("/skipped/link");
   });
+
+  test("keeps vanished sources when pruning is deferred", async () => {
+    const store = await newStore();
+    const path = join(await tempDir(), "kept.md");
+    await writeFile(path, "kept", "utf8");
+    const kept = await source(path, "claude-memory");
+    const fake = adapter(
+      async () => ({ sources: [kept], skipped: [] }),
+      async function* (input) {
+        yield {
+          sourceId: input.id,
+          sessions: [],
+          turns: [turn(input.id, "kept")],
+          docs: [],
+          evidence: [],
+          checkpoint: { byteOffset: 4 },
+          stats: { turns: 1 },
+        } satisfies ParseBatch;
+      },
+    );
+    await runScan(store, [fake], { scanBudgetMs: 60_000, concurrency: 1 });
+
+    const empty = adapter(async () => ({ sources: [], skipped: [] }), fake.parse);
+    await runScan(store, [empty], {
+      scanBudgetMs: 60_000,
+      concurrency: 1,
+      pruneMissing: false,
+    });
+
+    expect(store.listSources().map((row) => row.id)).toEqual([kept.id]);
+  });
+
+  test("processes instructions and curated memory before newer transcripts", async () => {
+    const store = await newStore();
+    const instructionPath = join(await tempDir(), "AGENTS.md");
+    const transcriptPath = join(await tempDir(), "transcript.jsonl");
+    await writeFile(instructionPath, "instructions", "utf8");
+    await writeFile(transcriptPath, "transcript", "utf8");
+    const instruction = await source(instructionPath, "instructions");
+    const transcript = await source(transcriptPath, "codex-jsonl");
+    transcript.mtimeMs = instruction.mtimeMs + 60_000;
+    const order: string[] = [];
+    const fake = adapter(
+      async () => ({ sources: [transcript, instruction], skipped: [] }),
+      async function* (input) {
+        order.push(input.kind);
+      },
+    );
+
+    await runScan(store, [fake], { scanBudgetMs: 60_000, concurrency: 1 });
+
+    expect(order).toEqual(["instructions", "codex-jsonl"]);
+  });
+
+  test("skips sources larger than maxSourceBytes", async () => {
+    const store = await newStore();
+    const path = join(await tempDir(), "large.md");
+    await writeFile(path, "x".repeat(100), "utf8");
+    const large = await source(path, "claude-memory");
+    let parsed = false;
+    const fake = adapter(
+      async () => ({ sources: [large], skipped: [] }),
+      async function* () {
+        parsed = true;
+      },
+    );
+
+    const result = await runScan(store, [fake], {
+      maxSourceBytes: 10,
+      scanBudgetMs: 60_000,
+      concurrency: 1,
+    });
+
+    expect(parsed).toBe(false);
+    expect(result.skipped).toBe(1);
+    expect(store.getMeta("last_scan_skipped")).toContain("too-large");
+  });
 });

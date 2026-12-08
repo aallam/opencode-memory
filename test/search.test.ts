@@ -202,6 +202,121 @@ describe("search", () => {
     expect(ids.size).toBe(25);
   });
 
+  test("cursor pagination survives ranking boosts", async () => {
+    const store = await newStore();
+    for (let index = 0; index < 25; index += 1) {
+      seedTurn(store, {
+        session: "ranked",
+        text: `item ${index}`,
+        role: index % 3 === 1 ? "user" : "assistant",
+        kind: index % 3 === 2 ? "tool-output" : "message",
+        ...(index % 3 === 2 ? { toolName: "read" } : {}),
+      });
+    }
+
+    const ids = new Set<string>();
+    let cursor: string | undefined;
+    let pages = 0;
+    do {
+      const response = await search(store, { query: "item", limit: 10, cursor });
+      for (const hit of response.results) ids.add(hit.id);
+      cursor = response.nextCursor;
+      pages += 1;
+    } while (cursor && pages < 10);
+
+    expect(ids.size).toBe(25);
+  });
+
+  test("session grouping fills the requested limit across many sessions", async () => {
+    const store = await newStore();
+    for (let session = 0; session < 10; session += 1) {
+      for (let index = 0; index < 20; index += 1) {
+        seedTurn(store, {
+          session: `group-${session}`,
+          text: `retry ${session} ${index}`,
+        });
+      }
+    }
+
+    const response = await search(store, { query: "retry", group: "session", limit: 10 });
+
+    expect(response.results).toHaveLength(10);
+    expect(response.nextCursor).toBeUndefined();
+  });
+
+  test("session scope targets Claude and Codex session ids", async () => {
+    const store = await newStore();
+    store.upsertSession({
+      id: "claude:abc",
+      sourceId: "seed",
+      harness: "claude",
+      externalId: "abc",
+      project: "/Users/fixture",
+      directory: "/Users/fixture",
+      title: "Claude session",
+      createdMs: 1_000,
+      updatedMs: 2_000,
+    });
+    store.upsertTurns([
+      {
+        id: "turn:claude:1",
+        sourceId: "seed",
+        sessionId: "claude:abc",
+        harness: "claude",
+        seq: 900,
+        role: "user",
+        kind: "message",
+        timeMs: Date.now(),
+        text: "needle in a claude session",
+        project: "/Users/fixture",
+        directory: "/Users/fixture",
+        hash: "hash",
+      },
+    ]);
+
+    const scoped = await search(store, {
+      query: "needle",
+      scope: "session",
+      sessionID: "claude:abc",
+    });
+    expect(scoped.results).toHaveLength(1);
+
+    const regex = await search(store, {
+      query: "needle",
+      match: "regex",
+      sessions: ["claude:abc"],
+    });
+    expect(regex.results).toHaveLength(1);
+  });
+
+  test("project scope treats LIKE wildcards in paths literally", async () => {
+    const store = await newStore();
+    const literal = seedTurn(store, {
+      session: "wild",
+      project: "/Users/a_b",
+      text: "cache policy",
+    });
+    seedTurn(store, {
+      session: "wild-other",
+      project: "/Users/aXb/sub",
+      text: "cache policy",
+    });
+
+    const scoped = await search(store, {
+      query: "cache",
+      scope: "project",
+      project: "/Users/a_b",
+    });
+    expect(scoped.results.map((hit) => hit.id)).toEqual([literal]);
+
+    const bypass = await search(
+      store,
+      { query: "cache", scope: "project", project: "/%" },
+      { global: false },
+    );
+    expect(bypass.results).toHaveLength(0);
+  });
+
   test("cursor rejects a changed query", async () => {
     const store = await newStore();
     seedTurn(store, { session: "sa", text: "retry item" });

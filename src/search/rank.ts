@@ -1,4 +1,5 @@
 import { snippet as makeTextSnippet } from "../bounded";
+import { boundCitation } from "../json";
 import type { SearchGroup, SearchHit, SearchInput, SearchLayer } from "./results";
 
 /** A joined turn/doc row returned by the query layer. */
@@ -58,7 +59,7 @@ export function rankRows(rows: RankRow[], input: SearchInput): SearchHit[] {
       score -= 1;
     }
 
-    const snippet =
+    const rawSnippet =
       row.snippet && row.snippet.trim() !== ""
         ? row.snippet
         : makeTextSnippet(
@@ -68,6 +69,8 @@ export function rankRows(rows: RankRow[], input: SearchInput): SearchHit[] {
             query,
             width,
           );
+    const snippet =
+      rawSnippet.length <= width ? rawSnippet : makeTextSnippet(rawSnippet, query, width);
 
     return {
       id: row.id,
@@ -90,7 +93,7 @@ export function rankRows(rows: RankRow[], input: SearchInput): SearchHit[] {
         ...(row.sessionID ? { sessionID: row.sessionID } : {}),
         ...(row.sourceID ? { sourceID: row.sourceID } : {}),
       },
-      ...(row.citation ? { citation: row.citation } : {}),
+      ...(row.citation ? { citation: boundCitation(row.citation) } : {}),
     } satisfies SearchHit;
   });
 

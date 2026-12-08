@@ -17,6 +17,7 @@ export interface WriterStatus {
 /** Writer cadence and lease settings layered over scan options. */
 export interface WriterOptions extends ScanOptions {
   scanIntervalMs?: number;
+  fullScanIntervalMs?: number;
   idleDelayMs?: number;
   leaseTtlMs?: number;
   owner?: string;
@@ -43,10 +44,13 @@ export function createWriter(
   const owner =
     options.owner ?? `opencode-memory:${process.pid}:${Math.random().toString(36).slice(2)}`;
   const scanIntervalMs = options.scanIntervalMs ?? 30_000;
+  const fullScanIntervalMs = options.fullScanIntervalMs ?? 300_000;
   const idleDelayMs = options.idleDelayMs ?? 200;
   const leaseTtlMs = options.leaseTtlMs ?? 30_000;
+  let lastFullScanAt = 0;
   const scanOptions: ScanOptions = {
     maxFiles: options.maxFiles,
+    maxSourceBytes: options.maxSourceBytes,
     scanBudgetMs: options.scanBudgetMs,
     concurrency: options.concurrency,
     replaceKinds: options.replaceKinds,
@@ -96,7 +100,15 @@ export function createWriter(
     heartbeat.unref?.();
 
     try {
-      const result = await runScan(store, adapters, scanOptions, controller.signal);
+      const now = Date.now();
+      const fullScan = lastFullScanAt === 0 || now - lastFullScanAt >= fullScanIntervalMs;
+      const result = await runScan(
+        store,
+        adapters,
+        { ...scanOptions, pruneMissing: fullScan },
+        controller.signal,
+      );
+      if (fullScan && result.errors === 0) lastFullScanAt = now;
       status = {
         ready: true,
         indexing: !result.done,

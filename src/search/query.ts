@@ -1,11 +1,14 @@
 import { hashId, parseTimeBound } from "../bounded";
 import { normalizeProject } from "../paths";
+import { normalizeSessionId } from "../session-id";
+import { escapeLike } from "../sql";
 import type { SqlValue } from "../runtime/sqlite";
 import type { Store } from "../index/store";
 import { groupHits, rankRows, type RankRow } from "./rank";
 import {
   makeCoverage,
   type SearchContext,
+  type SearchIdentity,
   type SearchInput,
   type SearchLayer,
   type SearchResponse,
@@ -15,7 +18,11 @@ const DEFAULT_LIMIT = 10;
 const MAX_LIMIT = 50;
 const MAX_REGEX_LENGTH = 200;
 const MAX_REGEX_CANDIDATES = 5_000;
-const MAX_FETCH = 5_000;
+const MAX_REGEX_MS = 250;
+const MAX_REGEX_TEXT = 20_000;
+const MAX_FETCH = 500;
+const MAX_FETCH_HARD = 5_000;
+const MAX_GROUP_FETCH = 10_000;
 
 const STOP_WORDS = new Set([
   "and",
@@ -111,6 +118,70 @@ export function parseSearchInput(raw: unknown): SearchInput {
   return input;
 }
 
+/** Resolves the effective scope, match mode, grouping, project and session ids. */
+export function resolveSearchIdentity(
+  input: SearchInput,
+  context: SearchContext = {},
+): SearchIdentity {
+  const scope = input.scope ?? (context.global === false ? "project" : "global");
+  const match = input.match ?? "smart";
+  const group = input.group ?? "record";
+  const projectInput = input.project ?? context.project ?? context.directory;
+  const project = projectInput ? normalizeProject(projectInput) : undefined;
+  const currentSessionID = context.sessionID ? normalizeSessionId(context.sessionID) : undefined;
+  const sessionIDInput = input.sessionID ?? context.sessionID;
+  const sessionID = sessionIDInput ? normalizeSessionId(sessionIDInput) : undefined;
+  return {
+    scope,
+    match,
+    group,
+    ...(project ? { project } : {}),
+    ...(currentSessionID ? { currentSessionID } : {}),
+    ...(sessionID ? { sessionID } : {}),
+  };
+}
+
+/** Stable identity for one search, excluding the cursor that pages it. */
+export function computeSearchQueryHash(input: SearchInput, identity: SearchIdentity): string {
+  return hashId([
+    JSON.stringify({
+      ...input,
+      cursor: undefined,
+      project: identity.project,
+      scope: identity.scope,
+      match: identity.match,
+      group: identity.group,
+    }),
+  ]);
+}
+
+/** Encodes a search offset cursor. */
+export function encodeSearchCursor(offset: number, queryHash: string): string {
+  return encodeCursor({ offset, queryHash });
+}
+
+/** Decodes and validates a search offset cursor against the current query. */
+export function decodeSearchCursor(cursor: string | undefined, queryHash: string): number {
+  if (!cursor) return 0;
+  let parsed: Cursor;
+  try {
+    parsed = JSON.parse(Buffer.from(cursor, "base64url").toString("utf8")) as Cursor;
+  } catch {
+    throw new Error("invalid search cursor");
+  }
+  if (parsed.queryHash !== queryHash) {
+    throw new Error("cursor does not match the current query");
+  }
+  if (!Number.isInteger(parsed.offset) || parsed.offset < 0) {
+    throw new Error("invalid search cursor offset");
+  }
+  return parsed.offset;
+}
+
+function throwIfAborted(signal: AbortSignal | undefined): void {
+  if (signal?.aborted) throw new Error("search aborted");
+}
+
 /**
  * Searches indexed turns and docs with lexical ranking, filters, grouping and
  * opaque offset cursors. Falls back to bounded substring search without FTS5.
@@ -121,14 +192,11 @@ export async function search(
   context: SearchContext = {},
 ): Promise<SearchResponse> {
   const input = parseSearchInput(rawInput);
-  const scope = input.scope ?? (context.global === false ? "project" : "global");
-  const match = input.match ?? "smart";
-  const group = input.group ?? "record";
+  const identity = resolveSearchIdentity(input, context);
+  const { scope, match, group, project, currentSessionID, sessionID } = identity;
   const limit = input.limit ?? DEFAULT_LIMIT;
-  const projectInput = input.project ?? context.project ?? context.directory;
-  const project = projectInput ? normalizeProject(projectInput) : undefined;
-  const currentSessionID = normalizeSessionId(context.sessionID);
-  const sessionID = normalizeSessionId(input.sessionID ?? context.sessionID);
+
+  throwIfAborted(context.signal);
 
   if (scope === "global" && context.global === false) {
     throw new Error("global scope is disabled by the plugin configuration");
@@ -146,17 +214,9 @@ export async function search(
     throw new Error(`regex is limited to ${MAX_REGEX_LENGTH} characters`);
   }
 
-  const queryHash = hashId([
-    JSON.stringify({
-      ...input,
-      cursor: undefined,
-      project,
-      scope,
-      match,
-      group,
-    }),
-  ]);
-  const offset = decodeCursor(input.cursor, queryHash);
+  const queryHash = computeSearchQueryHash(input, identity);
+  const offset = decodeSearchCursor(input.cursor, queryHash);
+  throwIfAborted(context.signal);
   const family =
     input.excludeFamily && currentSessionID ? familySessions(store, currentSessionID) : undefined;
   const filters = buildFilters(input, {
@@ -167,11 +227,11 @@ export async function search(
     family,
     excludeCurrent: input.excludeCurrentSession ?? (scope === "project" || scope === "global"),
   });
-  const fetchLimit = Math.min(
-    MAX_FETCH,
-    Math.max(limit + offset + 1, (limit + offset + 1) * (group === "record" ? 1 : 5)),
-  );
-  const queried = queryRows(store, input, filters, fetchLimit, match);
+  const fetchLimit =
+    group === "record"
+      ? Math.min(MAX_FETCH_HARD, Math.max(MAX_FETCH, offset + limit + 1))
+      : MAX_GROUP_FETCH;
+  const queried = queryRows(store, input, filters, fetchLimit, match, context.signal);
   const ranked = rankRows(queried.rows, input);
   const grouped = groupHits(ranked, group);
   const results = grouped.slice(offset, offset + limit);
@@ -222,7 +282,7 @@ function buildFilters(input: SearchInput, options: FilterOptions): Filters {
   }
   if (options.scope === "project" && options.project) {
     where.push("(r.project = ? OR r.project LIKE ? ESCAPE '\\')");
-    params.push(options.project, `${options.project}/%`);
+    params.push(options.project, `${escapeLike(options.project)}/%`);
   }
   if (options.scope === "session" && options.sessionID) {
     where.push("r.session_id = ?");
@@ -231,10 +291,10 @@ function buildFilters(input: SearchInput, options: FilterOptions): Filters {
   if (input.directory) {
     const directory = normalizeProject(input.directory);
     where.push("(r.directory = ? OR r.project = ? OR r.project LIKE ? ESCAPE '\\')");
-    params.push(directory, directory, `${directory}/%`);
+    params.push(directory, directory, `${escapeLike(directory)}/%`);
   }
   if (input.sessions && input.sessions.length > 0) {
-    const sessions = input.sessions.map(normalizeSessionId).filter(isString);
+    const sessions = input.sessions.map((id) => normalizeSessionId(id)).filter(isString);
     if (sessions.length > 0) {
       where.push(`r.session_id IN (${sessions.map(() => "?").join(", ")})`);
       params.push(...sessions);
@@ -290,6 +350,7 @@ function queryRows(
   filters: Filters,
   fetchLimit: number,
   match: "smart" | "literal" | "regex",
+  signal?: AbortSignal,
 ): QueryResult {
   const where = filters.where.length > 0 ? ` AND ${filters.where.join(" AND ")}` : "";
   const query = input.query.trim();
@@ -298,12 +359,22 @@ function queryRows(
     const regex = new RegExp(query, "i");
     const sql = `WITH records AS (${RECORDS_CTE})
       SELECT r.* FROM records r WHERE 1 = 1${where}
-      ORDER BY r.updated_ms DESC LIMIT ?`;
+      ORDER BY r.updated_ms DESC, r.id ASC LIMIT ?`;
+    const candidateLimit = Math.max(MAX_REGEX_CANDIDATES, fetchLimit);
     const rows = store.db
-      .all<Record<string, unknown>>(sql, [...filters.params, MAX_REGEX_CANDIDATES])
+      .all<Record<string, unknown>>(sql, [...filters.params, candidateLimit])
       .map(mapRow);
-    const filtered = rows.filter((row) => regex.test(recordText(row)));
-    return { rows: filtered.slice(0, fetchLimit), capped: rows.length >= MAX_REGEX_CANDIDATES };
+    const started = Date.now();
+    const filtered: RankRow[] = [];
+    let capped = rows.length >= candidateLimit;
+    for (const row of rows) {
+      if (signal?.aborted || Date.now() - started > MAX_REGEX_MS) {
+        capped = true;
+        break;
+      }
+      if (regex.test(recordText(row).slice(0, MAX_REGEX_TEXT))) filtered.push(row);
+    }
+    return { rows: filtered.slice(0, fetchLimit), capped };
   }
 
   const literal = match === "literal" || !store.fts5 || query === "";
@@ -315,31 +386,27 @@ function queryRows(
             OR (r.layer = 'doc' AND instr(lower(coalesce(r.doc_title, '') || ' ' || coalesce(r.doc_description, '') || ' ' || r.body_text), lower(?)) > 0))`;
     const sql = `WITH records AS (${RECORDS_CTE})
       SELECT r.* FROM records r WHERE 1 = 1${where}${textFilter}
-      ORDER BY r.updated_ms DESC LIMIT ?`;
+      ORDER BY r.updated_ms DESC, r.id ASC LIMIT ?`;
     const params: SqlValue[] = [...filters.params];
     if (query !== "") params.push(query, query);
     params.push(fetchLimit);
-    return {
-      rows: store.db.all<Record<string, unknown>>(sql, params).map(mapRow),
-      capped: false,
-    };
+    const rows = store.db.all<Record<string, unknown>>(sql, params).map(mapRow);
+    return { rows, capped: rows.length >= fetchLimit };
   }
 
   const ftsQuery = buildFtsQuery(query, "smart");
   const sql = `WITH records AS (${RECORDS_CTE})
     SELECT r.*, bm25(search_fts, 0, 0, 0, 0, 5.0, 1.0, 2.0) AS score,
-      snippet(search_fts, 5, '[', ']', '...', 32) AS snippet
+      snippet(search_fts, -1, '[', ']', '...', 32) AS snippet
     FROM search_fts
     JOIN records r ON r.id = search_fts.record_id
     WHERE search_fts MATCH ?${where}
-    ORDER BY score ASC, r.updated_ms DESC
+    ORDER BY score ASC, r.updated_ms DESC, r.id ASC
     LIMIT ?`;
-  return {
-    rows: store.db
-      .all<Record<string, unknown>>(sql, [ftsQuery, ...filters.params, fetchLimit])
-      .map(mapRow),
-    capped: false,
-  };
+  const rows = store.db
+    .all<Record<string, unknown>>(sql, [ftsQuery, ...filters.params, fetchLimit])
+    .map(mapRow);
+  return { rows, capped: rows.length >= fetchLimit };
 }
 
 function mapRow(row: Record<string, unknown>): RankRow {
@@ -393,11 +460,6 @@ function quoteFts(value: string): string {
   return `"${value.replaceAll('"', '""')}"`;
 }
 
-function normalizeSessionId(value: string | undefined): string | undefined {
-  if (!value) return undefined;
-  return value.startsWith("opencode:") ? value : `opencode:${value}`;
-}
-
 function familySessions(store: Store, current: string): Set<string> {
   const rows = store.db.all<{ id: string; parent_id: string | null }>(
     "SELECT id, parent_id FROM sessions",
@@ -420,7 +482,7 @@ function familySessions(store: Store, current: string): Set<string> {
       }
     }
   };
-  addChildren(current);
+  for (const id of [...family]) addChildren(id);
   return family;
 }
 
@@ -461,23 +523,6 @@ interface Cursor {
 
 function encodeCursor(cursor: Cursor): string {
   return Buffer.from(JSON.stringify(cursor), "utf8").toString("base64url");
-}
-
-function decodeCursor(cursor: string | undefined, queryHash: string): number {
-  if (!cursor) return 0;
-  let parsed: Cursor;
-  try {
-    parsed = JSON.parse(Buffer.from(cursor, "base64url").toString("utf8")) as Cursor;
-  } catch {
-    throw new Error("invalid search cursor");
-  }
-  if (parsed.queryHash !== queryHash) {
-    throw new Error("cursor does not match the current query");
-  }
-  if (!Number.isInteger(parsed.offset) || parsed.offset < 0) {
-    throw new Error("invalid search cursor offset");
-  }
-  return parsed.offset;
 }
 
 function clamp(value: unknown, fallback: number, min: number, max: number): number {

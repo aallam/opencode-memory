@@ -41,6 +41,17 @@ export interface SearchContext {
   directory?: string;
   global?: boolean;
   index?: { ready?: boolean; indexing?: boolean };
+  signal?: AbortSignal;
+}
+
+/** Resolved search identity used by the cursor and by callers that page results. */
+export interface SearchIdentity {
+  scope: "project" | "global" | "session";
+  match: SearchMatch;
+  group: SearchGroup;
+  project?: string;
+  currentSessionID?: string;
+  sessionID?: string;
 }
 
 /** Where a result can be read from. */

@@ -28,6 +28,8 @@ export interface ScanProgress {
 /** Tunables for discovery and one scan slice. */
 export interface ScanOptions {
   maxFiles?: number;
+  maxSourceBytes?: number;
+  pruneMissing?: boolean;
   scanBudgetMs?: number;
   concurrency?: number;
   replaceKinds?: ReadonlySet<SourceKind>;
@@ -62,6 +64,15 @@ export async function discoverAll(
     });
     skipped.push(...discovery.skipped);
     for (const source of discovery.sources) {
+      const database = source.kind === "opencode-db" || source.kind === "codex-sqlite";
+      if (
+        !database &&
+        options.maxSourceBytes !== undefined &&
+        source.size > options.maxSourceBytes
+      ) {
+        skipped.push({ path: source.path, reason: "too-large" });
+        continue;
+      }
       const existing = byId.get(source.id);
       if (!existing || source.mtimeMs > existing.source.mtimeMs) {
         byId.set(source.id, { adapter, source });
@@ -70,7 +81,9 @@ export async function discoverAll(
   }
 
   const sorted = [...byId.values()].sort(
-    (left, right) => right.source.mtimeMs - left.source.mtimeMs,
+    (left, right) =>
+      sourcePriority(left.source.kind) - sourcePriority(right.source.kind) ||
+      right.source.mtimeMs - left.source.mtimeMs,
   );
   for (const entry of sorted.slice(maxFiles)) {
     skipped.push({ path: entry.source.path, reason: "too-many" });
@@ -98,8 +111,10 @@ export async function runScan(
   const stored = new Map(store.listSources().map((row) => [row.id, row]));
   const discoveredIds = new Set(discovery.sources.map((entry) => entry.source.id));
 
-  for (const id of stored.keys()) {
-    if (!discoveredIds.has(id)) store.deleteSource(id);
+  if (options.pruneMissing !== false) {
+    for (const id of stored.keys()) {
+      if (!discoveredIds.has(id)) store.deleteSource(id);
+    }
   }
 
   const pending = discovery.sources.filter((entry) => {
@@ -201,6 +216,13 @@ async function processSource(
     store.setSourceError(source.id, describeError(error));
     return true;
   }
+}
+
+function sourcePriority(kind: SourceKind): number {
+  if (kind === "instructions") return 0;
+  if (kind === "claude-memory" || kind === "codex-memory") return 1;
+  if (kind === "opencode-db") return 2;
+  return 3;
 }
 
 function describeError(error: unknown): string {
