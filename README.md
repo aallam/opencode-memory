@@ -170,9 +170,16 @@ sources.
 Check the index without opening a session:
 
 ```sh
-npx @aallam/opencode-memory status
-npx @aallam/opencode-memory status --json
-npx @aallam/opencode-memory status --progress
+npx --yes --package @aallam/opencode-memory@latest opencode-memory status
+npx --yes --package @aallam/opencode-memory@latest opencode-memory status --json
+npx --yes --package @aallam/opencode-memory@latest opencode-memory status --progress
+```
+
+Or install it globally for a shorter command:
+
+```sh
+npm install -g @aallam/opencode-memory
+opencode-memory status
 ```
 
 `--progress` compares current source discovery with stored file checkpoints and errors to estimate
