@@ -35,11 +35,13 @@ export async function discoverCodexMemory(
   const skipped: SkippedSource[] = [];
 
   const addFile = async (path: string, kind: "codex-memory") => {
-    const info = await lstat(path).catch(() => undefined);
-    if (!info) {
-      skipped.push({ path, reason: "unreadable" });
-      return;
-    }
+    const info = await lstat(path).catch((error: unknown) => {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+        skipped.push({ path, reason: "unreadable" });
+      }
+      return undefined;
+    });
+    if (!info) return;
     if (info.isSymbolicLink()) {
       skipped.push({ path, reason: "symlink" });
       return;

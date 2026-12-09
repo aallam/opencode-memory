@@ -1,9 +1,5 @@
-import { dirname } from "node:path";
 import { Plugin } from "@opencode/plugin";
-import { createClaudeMemoryAdapter, createClaudeTranscriptAdapter } from "./adapters/claude";
-import { createCodexMemoryAdapter, createCodexTranscriptAdapter } from "./adapters/codex";
-import { createInstructionsAdapter } from "./adapters/instructions";
-import { createOpencodeAdapter } from "./adapters/opencode";
+import { createDefaultAdapters } from "./adapters/defaults";
 import { openStore, type Store } from "./index/store";
 import { createWriter, type Writer } from "./index/writer";
 import { createLogger } from "./log";
@@ -68,15 +64,7 @@ export default Plugin.define({
 
     const project = context.location.project?.canonical ?? context.location.directory;
     const directory = context.location.directory;
-    const home = dirname(options.claudeRoot);
-    const adapters = [
-      createOpencodeAdapter({ dbPath: opencodeDbPath }),
-      createClaudeMemoryAdapter({ root: options.claudeRoot }),
-      createClaudeTranscriptAdapter({ root: options.claudeRoot }),
-      createCodexMemoryAdapter({ root: options.codexRoot }),
-      createCodexTranscriptAdapter({ root: options.codexRoot }),
-      createInstructionsAdapter({ home, projectRoots: [project, directory] }),
-    ];
+    const adapters = createDefaultAdapters(options, [project, directory]);
 
     const writer: Writer | undefined = store
       ? createWriter(

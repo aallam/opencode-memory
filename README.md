@@ -165,6 +165,22 @@ Call `memory_sources` to check progress. It reports `index.ready`, `index.indexi
 The first run over a large Codex or Claude corpus can take minutes. Later runs only process changed
 sources.
 
+## Status CLI
+
+Check the index without opening a session:
+
+```sh
+npx @aallam/opencode-memory status
+npx @aallam/opencode-memory status --json
+npx @aallam/opencode-memory status --progress
+```
+
+`--progress` compares current source discovery with stored file checkpoints and errors to estimate
+file coverage. Databases are reported separately so a lagging SQLite checkpoint is not counted as a
+completed file. It is approximate, takes longer, and uses the default source roots plus the current
+directory for instruction discovery; custom plugin options are not read. Use `--store <path>` for a
+non-default index path.
+
 ## Privacy and safety
 
 - The plugin reads source stores and writes only its derived index and optional debug log.

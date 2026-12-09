@@ -103,6 +103,12 @@ function isBunRuntime(): boolean {
   return typeof (globalThis as { Bun?: unknown }).Bun !== "undefined";
 }
 
+async function loadNodeSqlite(): Promise<typeof import("node:sqlite")> {
+  // Keep the specifier dynamic so bundlers do not rewrite `node:sqlite`.
+  const specifier = "node:sqlite";
+  return (await import(specifier)) as typeof import("node:sqlite");
+}
+
 /** Opens or creates a SQLite file, preferring Bun's driver when available. */
 export async function openSqlite(path: string): Promise<OpenResult> {
   try {
@@ -110,7 +116,7 @@ export async function openSqlite(path: string): Promise<OpenResult> {
       const mod = await import("bun:sqlite");
       return { ok: true, db: makeDb(bunPrimitives(new mod.Database(path, { create: true }))) };
     }
-    const mod = await import("node:sqlite");
+    const mod = await loadNodeSqlite();
     return { ok: true, db: makeDb(nodePrimitives(new mod.DatabaseSync(path))) };
   } catch (error) {
     return { ok: false, reason: `cannot open ${path}: ${describeError(error)}` };
@@ -132,7 +138,7 @@ export async function openSqliteReadOnly(path: string): Promise<OpenResult> {
       const mod = await import("bun:sqlite");
       db = makeDb(bunPrimitives(new mod.Database(path, { readonly: true })));
     } else {
-      const mod = await import("node:sqlite");
+      const mod = await loadNodeSqlite();
       db = makeDb(nodePrimitives(new mod.DatabaseSync(path, { readOnly: true })));
     }
   } catch (error) {

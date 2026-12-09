@@ -7,6 +7,7 @@ interface PackageJson {
   version: string;
   exports: Record<string, unknown>;
   files: string[];
+  bin?: Record<string, string>;
   publishConfig?: { access?: string };
   repository?: { type?: string; url?: string };
 }
@@ -24,6 +25,7 @@ describe("package metadata", () => {
   test("exports only the v2 root entry", () => {
     expect(Object.keys(pkg.exports)).toEqual(["."]);
     expect(pkg.exports["./server"]).toBeUndefined();
+    expect(pkg.bin?.["opencode-memory"]).toBe("./dist/cli.js");
   });
 
   test("publishes only built output", () => {

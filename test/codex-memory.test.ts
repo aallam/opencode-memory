@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { cp, mkdtemp, readFile, rm } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -22,6 +22,18 @@ async function copyFixture(): Promise<string> {
   await cp(fixtureRoot, root, { recursive: true });
   return root;
 }
+
+test("does not report absent optional memory files as skipped", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "opencode-memory-codex-"));
+  dirs.push(dir);
+  const root = join(dir, "codex");
+  await mkdir(root, { recursive: true });
+
+  const discovery = await discoverCodexMemory(root);
+
+  expect(discovery.sources).toEqual([]);
+  expect(discovery.skipped).toEqual([]);
+});
 
 async function collect(adapter: Adapter): Promise<{
   sources: SourceRef[];
