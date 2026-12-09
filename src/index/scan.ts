@@ -121,6 +121,7 @@ export async function runScan(
     const previous = stored.get(entry.source.id);
     return (
       !previous ||
+      Boolean(previous.error) ||
       previous.size !== entry.source.size ||
       (previous.mtimeMs ?? 0) !== entry.source.mtimeMs
     );

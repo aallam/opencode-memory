@@ -172,6 +172,43 @@ describe("scan orchestration", () => {
     expect(store.db.get<{ n: number }>("SELECT count(*) AS n FROM turns")?.n).toBe(1);
   });
 
+  test("retries an errored source when it is unchanged", async () => {
+    const store = await newStore();
+    const path = join(await tempDir(), "retry.md");
+    await writeFile(path, "retry", "utf8");
+    const retry = await source(path, "claude-memory");
+    let fail = true;
+    let calls = 0;
+    const fake = adapter(
+      async () => ({ sources: [retry], skipped: [] }),
+      async function* (input) {
+        calls += 1;
+        if (fail) throw new Error("transient failure");
+        yield {
+          sourceId: input.id,
+          sessions: [],
+          turns: [turn(input.id, "retry")],
+          docs: [],
+          evidence: [],
+          checkpoint: { byteOffset: 5 },
+          stats: { turns: 1 },
+        } satisfies ParseBatch;
+      },
+    );
+
+    await runScan(store, [fake], { scanBudgetMs: 60_000, concurrency: 1 });
+    expect(store.listSources().find((row) => row.id === retry.id)?.error).toContain(
+      "transient failure",
+    );
+
+    fail = false;
+    const result = await runScan(store, [fake], { scanBudgetMs: 60_000, concurrency: 1 });
+
+    expect(result.errors).toBe(0);
+    expect(calls).toBe(2);
+    expect(store.listSources().find((row) => row.id === retry.id)?.error).toBeNull();
+  });
+
   test("deletes sources that disappeared and records skipped candidates", async () => {
     const store = await newStore();
     const firstPath = join(await tempDir(), "first.md");
